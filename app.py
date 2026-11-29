@@ -1,4 +1,4 @@
-"""RRB ALP CBT-1 mock test. Run: streamlit run app.py"""
+"""RRB ALP CBT-1 mock test, premium edition. Run: streamlit run app.py"""
 import base64, html, json, math, uuid, random, re, sqlite3, time
 from datetime import datetime
 from pathlib import Path
@@ -536,6 +536,78 @@ MOD_CSS = """<style>
 </style>"""
 st.markdown(MOD_CSS, unsafe_allow_html=True)
 
+PREMIUM_CSS = """<style>
+/* ===== PREMIUM THEME: navy + gold + ivory, one set of tokens ===== */
+:root{--navy:#0b2545;--navy2:#13315c;--gold:#c9a24a;--gold-soft:#f6e9c5;--ivory:#fbf8f1;--ink:#1b2430;--muted:#6b7686;--line:#eadfc4;--emerald:#1f7a4d;--crimson:#a4262c}
+.stApp{background:radial-gradient(1100px 420px at 50% -120px,rgba(201,162,74,.30),transparent 70%),linear-gradient(180deg,#fdf9ef 0,#faf7f0 480px,#f6f2e8 100%) !important}
+.stApp::before{content:"";position:fixed;left:0;right:0;top:0;height:4px;z-index:100;background:linear-gradient(90deg,#0b2545,#c9a24a 50%,#0b2545)}
+.stApp::after{height:3px !important;border-top:none !important;background:linear-gradient(90deg,transparent,#c9a24a,transparent) !important}
+.stApp ::selection{background:#f1e3b8}
+.stApp h1,.stApp h2,.stApp h3{color:var(--navy)}
+.stApp h3{position:relative;padding-bottom:.5rem;border-bottom:none !important}
+.stApp h3::after{content:"";position:absolute;left:0;bottom:0;width:56px;height:3px;border-radius:3px;background:var(--gold)}
+/* banners */
+.hero{border:1px solid rgba(201,162,74,.7) !important;border-radius:24px !important;box-shadow:0 24px 60px rgba(11,37,69,.28),inset 0 0 0 1px rgba(255,255,255,.08) !important}
+.hero h1{letter-spacing:-.5px}
+.hero h1::after{content:"";display:block;width:84px;height:3px;margin-top:10px;border-radius:3px;background:linear-gradient(90deg,#f1d78a,#c9a24a)}
+.hero.slim{border-radius:20px !important;background:repeating-linear-gradient(135deg,rgba(255,255,255,.035) 0 2px,transparent 2px 14px),linear-gradient(125deg,#0b2545 0%,#13315c 60%,#1d4a85 100%) !important}
+/* stat tiles */
+.stats div{background:rgba(255,255,255,.85) !important;border:1px solid var(--line) !important;border-top:3px solid var(--gold) !important;border-radius:16px !important;box-shadow:0 8px 24px rgba(11,37,69,.08);color:var(--muted)}
+.stats span{color:var(--navy) !important;-webkit-text-fill-color:var(--navy) !important}
+/* tabs: refined underline */
+.stTabs [data-baseweb="tab-list"]{gap:30px !important;border-bottom:1px solid var(--line)}
+.stTabs button[data-baseweb="tab"]{background:transparent !important;border:none !important;border-radius:0 !important;padding:12px 2px !important;box-shadow:none !important}
+.stTabs button[data-baseweb="tab"] p{color:var(--muted) !important;font-weight:600;font-size:1.02rem}
+.stTabs button[aria-selected="true"]{background:transparent !important;box-shadow:inset 0 -3px 0 var(--gold) !important}
+.stTabs button[aria-selected="true"] p{color:var(--navy) !important}
+/* cards and panels */
+[data-testid="stVerticalBlockBorderWrapper"]{background:#fff !important;border:1px solid var(--line) !important;border-radius:18px !important;box-shadow:0 8px 26px rgba(11,37,69,.07) !important}
+[class*="st-key-ec_"]{border-top:3px solid var(--gold) !important;transition:transform .2s,box-shadow .2s}
+[class*="st-key-ec_"]:hover{transform:translateY(-4px);box-shadow:0 18px 40px rgba(11,37,69,.16) !important}
+.tag{background:var(--navy) !important;color:var(--gold-soft) !important;border-radius:6px !important;letter-spacing:.14em;font-size:.68rem !important}
+.ecode{font-family:'Playfair Display',Georgia,serif;color:var(--navy) !important}.emeta b{color:var(--navy)}
+.estat.new{background:#e4f3ea !important;color:var(--emerald) !important}.estat.done{background:#f6ecd0 !important;color:#7a5a12 !important}
+.qmeta span,.chip{background:#f4ecd6 !important;color:#6b4e10 !important;font-weight:600;letter-spacing:.03em}
+.qmeta span:first-child{background:var(--navy) !important;color:var(--gold-soft) !important}
+/* inputs */
+[data-baseweb="input"]>div,[data-baseweb="select"]>div,[data-baseweb="textarea"]{border-radius:12px !important;border:1px solid var(--line) !important;background:#fff !important}
+[data-baseweb="input"]:focus-within>div{border-color:var(--gold) !important;box-shadow:0 0 0 3px rgba(201,162,74,.25) !important}
+/* buttons */
+:where(.stApp .stButton) > button:not([kind="primary"]),:where(.stApp .stDownloadButton) > button{border:1px solid #d9c9a0;border-radius:12px;background:#fff;color:var(--navy);font-weight:600;min-height:2.8rem;box-shadow:0 1px 2px rgba(11,37,69,.06)}
+.stButton>button[kind="primary"]{background:linear-gradient(135deg,#1f7a4d,#145c39) !important;border:1px solid #0f4a2e !important;border-radius:12px !important;box-shadow:0 6px 16px rgba(31,122,77,.30) !important;font-weight:700;letter-spacing:.3px;min-height:2.9rem}
+.stButton>button[kind="primary"]:hover{filter:brightness(1.1);transform:translateY(-1px)}
+.st-key-submit_top button{background:linear-gradient(135deg,#a4262c,#7d1d22) !important;border:1px solid #5e1519 !important;box-shadow:0 6px 16px rgba(164,38,44,.32) !important;min-height:3rem}
+.st-key-mark button{background:#fbf1d4 !important;border-color:#c9a24a !important;color:#7a5a12 !important}
+.st-key-clear button{background:#f4f1ea !important;color:#4a5565 !important}
+.st-key-clear_btn button:not(:disabled){background:linear-gradient(135deg,#a4262c,#7d1d22) !important;color:#fff !important;border:none !important}
+/* exam header: dark glass with gold digits */
+.topbar{background:linear-gradient(120deg,#0b2545,#13315c) !important;border:1px solid rgba(201,162,74,.6) !important;border-radius:16px !important;box-shadow:0 12px 30px rgba(11,37,69,.25) !important}
+.topbar .t{font-family:'Playfair Display',Georgia,serif;color:var(--gold-soft);font-size:1.25rem}.topbar .s{color:#b9c6d8}
+.pill{background:linear-gradient(135deg,#0b2545,#13315c) !important;border:1px solid rgba(201,162,74,.6) !important;border-radius:14px;padding:6px 18px;box-shadow:0 6px 16px rgba(11,37,69,.22)}
+.pill b{color:var(--gold-soft) !important;font-family:'Playfair Display',Georgia,serif;font-variant-numeric:tabular-nums;font-size:1.55rem}
+.pill span{color:#aebbd0 !important;letter-spacing:.12em}
+.pill.low{background:linear-gradient(135deg,#7d1d22,#a4262c) !important;border-color:#f2b8b5 !important}
+/* question and options */
+.st-key-qcard{background:#fff !important;border-left:4px solid var(--gold) !important;border-radius:20px !important}
+.qtext{font-size:1.4rem !important;line-height:1.6;color:#141c28 !important}
+[data-testid="stRadio"] label{border:1.5px solid var(--line) !important;border-radius:14px !important;background:#fff !important;padding:14px 18px !important;box-shadow:0 1px 3px rgba(11,37,69,.05);transition:.15s}
+[data-testid="stRadio"] label:hover{border-color:var(--gold) !important;background:#fffaf0 !important;transform:translateX(3px)}
+[data-testid="stRadio"] label:has(input:checked){border-color:var(--gold) !important;background:linear-gradient(90deg,#fff3d0,#fffaf0) !important;box-shadow:0 0 0 3px rgba(201,162,74,.22) !important}
+[data-testid="stRadio"] label p{font-size:1.08rem;color:var(--ink)}
+.prog{height:8px !important}.progtxt{color:var(--muted)}
+.st-key-palbox button{border-radius:9px !important;font-weight:700;min-height:2.3rem}
+.cnt div{border-radius:12px !important}
+/* results */
+[data-testid="stMetric"]{background:#fff !important;border:1px solid var(--line);border-left:4px solid var(--gold) !important;border-radius:16px !important;box-shadow:0 6px 18px rgba(11,37,69,.07)}
+[data-testid="stMetricValue"]{color:var(--navy) !important}
+[data-testid="stDataFrame"]{border-radius:14px;overflow:hidden;border:1px solid var(--line)}
+[data-testid="stExpander"]{border:1px solid var(--line) !important;border-radius:14px !important;background:#fff}
+[data-testid="stAlert"]{border-radius:14px}
+/* small screens */
+@media (max-width:768px){.block-container{padding:.8rem 1rem 2rem !important}.hero h1{font-size:1.7rem !important}.pill b{font-size:1.2rem}.qtext{font-size:1.2rem !important}}
+</style>"""
+st.markdown(PREMIUM_CSS, unsafe_allow_html=True)
+
 def hero(title, sub, trains=True):
     _, c = st.columns([9, 1.2])
     with c: fs_button()
@@ -714,7 +786,8 @@ if "exam" not in s:
         rows = avail.to_dict("records")
         for r0 in range(0, len(rows), 3):
             for col, r in zip(st.columns(3), rows[r0:r0 + 3]):
-                with col, st.container(border=True):
+                kid = re.sub(r"\W", "_", r["Code"])
+                with col, st.container(border=True, key=f"ec_{kid}"):
                     pre, date = card_meta(r["Code"])
                     stat = (f"<span class='estat done'>✔ {r['Attempts']} attempt{'s' if r['Attempts'] != 1 else ''} · best {r['Best %']:.0f}%</span>"
                             if r["Attempts"] and pd.notna(r["Best %"]) else "<span class='estat new'>● New</span>")
@@ -864,11 +937,12 @@ def pal_css():   # colour each palette button by state (needs Streamlit >= 1.39)
     for k in range(N):
         ans, mk = k in s.answers, k in s.marked
         bg, fg = ("#7c3aed", "#fff") if mk else ("#16a34a", "#fff") if ans else ("#fecaca", "#7f1d1d") if k in s.visited else ("#e2e8f0", "#334155")
-        ring = "outline:3px solid #0f172a;outline-offset:1px;" if k == s.cur else ""
+        ring = "outline:3px solid #c9a24a;outline-offset:2px;" if k == s.cur else ""
         r.append(f".st-key-p{k} button{{background:{bg};color:{fg};border:none;min-height:2.4rem;width:100%;{ring}}}"
                  f".st-key-p{k} button:hover{{color:{fg};filter:brightness(1.1)}}")
     return "".join(r) + "</style>"
 st.markdown(pal_css(), unsafe_allow_html=True)
+st.markdown(PREMIUM_CSS, unsafe_allow_html=True)      # re-applied after the per-question palette colours
 
 main, pal = st.columns([3, 1.1])
 i = s.cur; q = Q[i]
