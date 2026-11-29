@@ -3,6 +3,7 @@ import base64, html, json, math, uuid, random, re, sqlite3, time
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
+import inspect
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -12,6 +13,7 @@ CODE_RE = re.compile(r"^[A-Za-z0-9_\-]{2,60}$")   # letters, digits, - and _ onl
 NEG_RRB = 1 / 3
 SHORT = {"Mathematics": "Maths", "General Science": "Science", "General Awareness": "GA"}
 s = st.session_state
+RADIO_KW = {"width": "stretch"} if "width" in inspect.signature(st.radio).parameters else {}   # full-width answer cards
 st.set_page_config(page_title="RRB ALP CBT-1 Mock", layout="wide", initial_sidebar_state="collapsed")
 st.markdown("""<style>
 #MainMenu, footer, header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stSidebar"]{display:none !important}
@@ -317,8 +319,8 @@ st.markdown("""<style>
 .inst li{margin-bottom:.45rem;line-height:1.55}
 </style>""", unsafe_allow_html=True)
 
-FS_HTML = """<style>body{margin:0}button{width:100%;height:38px;border:none;border-radius:999px;cursor:pointer;font:600 14px Poppins,Segoe UI,sans-serif;
-color:#fff;background:linear-gradient(90deg,#4338ca,#0ea5e9);box-shadow:0 3px 10px rgba(67,56,202,.3)}button:hover{filter:brightness(1.1)}</style>
+FS_HTML = """<style>body{margin:0}button{width:100%;height:42px;border:1px solid rgba(201,162,74,.75);border-radius:12px;cursor:pointer;font:600 14px Poppins,Segoe UI,sans-serif;
+color:#f6e9c5;background:linear-gradient(135deg,#0b2545,#13315c);box-shadow:0 4px 12px rgba(11,37,69,.28)}button:hover{filter:brightness(1.1)}</style>
 <button id="b">⛶ Full screen</button>
 <script>
 const d = window.parent.document, b = document.getElementById('b');
@@ -530,7 +532,8 @@ MOD_CSS = """<style>
 /* answer options: full-width cards */
 [data-testid="stRadio"],[data-testid="stRadio"]>div,[data-testid="stRadio"] div[role="radiogroup"]{width:100% !important}
 [data-testid="stRadio"] div[role="radiogroup"]{display:flex;flex-direction:column;gap:10px}
-[data-testid="stRadio"] label{width:100% !important;max-width:none !important;display:flex !important;align-items:center;margin:0 !important}
+[data-testid="stRadio"] div[role="radiogroup"] label{width:100% !important;max-width:none !important;display:flex !important;align-items:center;margin:0 !important}
+[data-testid="stRadio"] [data-testid="stWidgetLabel"]{display:none !important}
 /* style-only blocks must not add blank gaps at the top of the page */
 [data-testid="stElementContainer"]:has(style){display:none !important}
 </style>"""
@@ -590,10 +593,10 @@ PREMIUM_CSS = """<style>
 /* question and options */
 .st-key-qcard{background:#fff !important;border-left:4px solid var(--gold) !important;border-radius:20px !important}
 .qtext{font-size:1.4rem !important;line-height:1.6;color:#141c28 !important}
-[data-testid="stRadio"] label{border:1.5px solid var(--line) !important;border-radius:14px !important;background:#fff !important;padding:14px 18px !important;box-shadow:0 1px 3px rgba(11,37,69,.05);transition:.15s}
-[data-testid="stRadio"] label:hover{border-color:var(--gold) !important;background:#fffaf0 !important;transform:translateX(3px)}
-[data-testid="stRadio"] label:has(input:checked){border-color:var(--gold) !important;background:linear-gradient(90deg,#fff3d0,#fffaf0) !important;box-shadow:0 0 0 3px rgba(201,162,74,.22) !important}
-[data-testid="stRadio"] label p{font-size:1.08rem;color:var(--ink)}
+[data-testid="stRadio"] div[role="radiogroup"] label{border:1.5px solid var(--line) !important;border-radius:14px !important;background:#fff !important;padding:14px 18px !important;box-shadow:0 1px 3px rgba(11,37,69,.05);transition:.15s}
+[data-testid="stRadio"] div[role="radiogroup"] label:hover{border-color:var(--gold) !important;background:#fffaf0 !important;transform:translateX(3px)}
+[data-testid="stRadio"] div[role="radiogroup"] label:has(input:checked){border-color:var(--gold) !important;background:linear-gradient(90deg,#fff3d0,#fffaf0) !important;box-shadow:0 0 0 3px rgba(201,162,74,.22) !important}
+[data-testid="stRadio"] div[role="radiogroup"] label p{font-size:1.08rem;color:var(--ink)}
 .prog{height:8px !important}.progtxt{color:var(--muted)}
 .st-key-palbox button{border-radius:9px !important;font-weight:700;min-height:2.3rem}
 .cnt div{border-radius:12px !important}
@@ -951,7 +954,7 @@ with main:
         st.markdown(f"<div class='qmeta'><span>Q {i+1} / {N}</span><span>{html.escape(q['section'])}</span>{'' if q['topic'] == q['section'] else '<span>' + html.escape(q['topic']) + '</span>'}<span>{html.escape(q['difficulty'])}</span></div>"
                     f"<div class='qtext'>{q['question']}</div>", unsafe_allow_html=True)
         st.radio("Options", range(4), index=s.answers.get(i), key=f"opt{i}", label_visibility="collapsed",
-                 format_func=lambda k: f"{'ABCD'[k]}.  {q['options'][k]}", on_change=save_answer, args=(i,))
+                 format_func=lambda k: f"{'ABCD'[k]}.  {q['options'][k]}", on_change=save_answer, args=(i,), **RADIO_KW)
     c = st.columns(4)
     c[0].button("⬅ Previous", key="prevq", disabled=i == 0, on_click=goto, args=(i-1,), width="stretch")
     if c[1].button("Clear response", key="clear", width="stretch"):
