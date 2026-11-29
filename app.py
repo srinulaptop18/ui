@@ -13,6 +13,7 @@ CODE_RE = re.compile(r"^[A-Za-z0-9_\-]{2,60}$")   # letters, digits, - and _ onl
 NEG_RRB = 1 / 3
 SHORT = {"Mathematics": "Maths", "General Science": "Science", "General Awareness": "GA"}
 s = st.session_state
+FLAG_AT = 3          # tab switches that flag an exam
 RADIO_KW = {"width": "stretch"} if "width" in inspect.signature(st.radio).parameters else {}   # full-width answer cards
 st.set_page_config(page_title="RRB ALP CBT-1 Mock", layout="wide", initial_sidebar_state="collapsed")
 st.markdown("""<style>
@@ -127,6 +128,9 @@ def conn():
     c.execute("CREATE TABLE IF NOT EXISTS progress2(sid TEXT PRIMARY KEY, saved REAL, data TEXT)")
     try: c.execute("ALTER TABLE attempts ADD COLUMN name TEXT")
     except sqlite3.OperationalError: pass
+    for col, typ in (("switches", "INT"), ("flagged", "INT"), ("switch_log", "TEXT")):
+        try: c.execute(f"ALTER TABLE attempts ADD COLUMN {col} {typ}")
+        except sqlite3.OperationalError: pass
     return c
 
 def last_name():
@@ -155,9 +159,9 @@ def list_exams():
 
 def save_attempt(code, m, detail, name):
     with conn() as c:
-        c.execute("INSERT INTO attempts(code,ts,score,maxscore,correct,wrong,skipped,accuracy,total_time,neg,detail,name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO attempts(code,ts,score,maxscore,correct,wrong,skipped,accuracy,total_time,neg,detail,name,switches,flagged,switch_log) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (code, datetime.now().strftime("%Y-%m-%d %H:%M"), m["score"], m["max"], m["correct"], m["wrong"], m["skipped"],
-                   m["accuracy"], m["total_time"], m["neg"], json.dumps(detail), name))
+                   m["accuracy"], m["total_time"], m["neg"], json.dumps(detail), name, int(m.get("switches", 0)), int(bool(m.get("flagged"))), json.dumps(m.get("switch_log", []))))
 
 def analyse(exam, answers, qtime):
     Q = exam["questions"]; target = exam["duration_minutes"] * 60 / len(Q)   # benchmark secs per question
@@ -195,7 +199,8 @@ def make_pdf(title, summary, sec, top, det):
 def start(exam, name=None):
     n, now = len(exam["questions"]), time.time()
     s.update(exam=exam, answers={}, marked=set(), visited={0}, qtime=[0.0]*n, cur=0, last=now, start=now,
-             submitted=False, end=None, saved=False, confirm=False, name=name or last_name() or "Candidate")
+             submitted=False, end=None, saved=False, confirm=False, name=name or last_name() or "Candidate",
+             tab_switches=0, flagged=False, switch_log=[], last_switch_t=0.0)
     s.pop("pending", None)
 
 def flush():
@@ -216,7 +221,8 @@ def sid():
 def inprog_save():
     qt = list(s.qtime); qt[s.cur] += time.time() - s.last
     data = dict(exam=s.exam, answers=s.answers, marked=sorted(s.marked), visited=sorted(s.visited),
-                qtime=qt, cur=s.cur, start=s.start, name=s.name)
+                qtime=qt, cur=s.cur, start=s.start, name=s.name,
+                switches=s.get("tab_switches", 0), flagged=bool(s.get("flagged")), switch_log=s.get("switch_log", []))
     with conn() as c:
         c.execute("INSERT OR REPLACE INTO progress2(sid, saved, data) VALUES(?, ?, ?)", (sid(), time.time(), json.dumps(data)))
 
@@ -235,10 +241,19 @@ def submit():
 def resume(d):
     s.update(exam=d["exam"], answers={int(k): v for k, v in d["answers"].items()}, marked=set(d["marked"]),
              visited=set(d["visited"]), qtime=d["qtime"], cur=d["cur"], last=time.time(), start=d["start"],
-             submitted=False, end=None, saved=False, confirm=False, name=d["name"])
+             submitted=False, end=None, saved=False, confirm=False, name=d["name"],
+             tab_switches=d.get("switches", 0), flagged=d.get("flagged", False), switch_log=d.get("switch_log", []), last_switch_t=0.0)
     s.pop("pending", None)
     if time.time() - d["start"] >= d["exam"]["duration_minutes"] * 60:
         submit()          # time ran out while the page was closed
+
+def record_switch():
+    """Called when the browser reports that the student left this tab/window and came back."""
+    if s.get("submitted") or time.time() - s.get("last_switch_t", 0.0) < 2: return     # ignore duplicates within 2 s
+    s.last_switch_t = time.time()
+    s.tab_switches = s.get("tab_switches", 0) + 1
+    s.switch_log = list(s.get("switch_log", [])) + [datetime.now().strftime("%H:%M:%S")]
+    if s.tab_switches >= FLAG_AT: s.flagged = True
 
 def save_answer(i):
     v = s.get(f"opt{i}")
@@ -291,7 +306,8 @@ def _progress(att):
         weak = t[(t.Questions >= 3) & (t["Accuracy %"] < 50)].topic.tolist()
         st.error("Persistently weak (<50%, 3+ questions): " + (", ".join(weak) or "none"))
         st.subheader("History")
-        st.dataframe(real[["ts", "code", "score", "maxscore", "correct", "wrong", "skipped", "accuracy"]].iloc[::-1],
+        real["Flag"] = real["flagged"].fillna(0).astype(int).map({1: "🚩 Flagged"}).fillna("") if "flagged" in real else ""
+        st.dataframe(real[["ts", "code", "score", "maxscore", "correct", "wrong", "skipped", "accuracy", "Flag"]].iloc[::-1],
                      width="stretch", hide_index=True)
     latest = {}
     for dj in att.detail:                       # latest result per question wins
@@ -331,9 +347,30 @@ d.addEventListener('fullscreenchange', upd); upd();
 window.addEventListener('pagehide', () => d.removeEventListener('fullscreenchange', upd));
 </script>"""
 
+def _embed(page, height):
+    if hasattr(st, "iframe"): st.iframe(page, height=height)       # newer Streamlit
+    else: components.html(page, height=height)                       # older Streamlit
+
 def fs_button():
-    if hasattr(st, "iframe"): st.iframe(FS_HTML, height=46)      # newer Streamlit
-    else: components.html(FS_HTML, height=46)                    # older Streamlit
+    _embed(FS_HTML, 46)
+
+# Runs in the browser: when the student leaves the tab/window and returns, it clicks a hidden Streamlit button.
+# A click inside this page's own iframes (e.g. the full-screen button) is NOT counted, because the page keeps focus.
+WATCH_HTML = """<script>
+(function () {
+  var P = window.parent, D = P.document, old = P.__tabWatch;
+  if (old) { D.removeEventListener('visibilitychange', old.v); P.removeEventListener('blur', old.b); P.removeEventListener('focus', old.f); }
+  var st = (old && old.st) || {left: false};
+  function click() { try { var b = D.querySelector('.st-key-tabswitch_btn button'); if (b) b.click(); } catch (e) {} }
+  function left() { st.left = true; }
+  function back() { if (st.left) { st.left = false; click(); } }
+  var v = function () { if (D.hidden) left(); else back(); };
+  var b = function () { setTimeout(function () { if (D.hidden || !D.hasFocus()) left(); }, 250); };
+  var f = function () { back(); };
+  D.addEventListener('visibilitychange', v); P.addEventListener('blur', b); P.addEventListener('focus', f);
+  P.__tabWatch = {v: v, b: b, f: f, st: st};
+})();
+</script>"""
 
 def _svg_doc(body, label):
     return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 112" width="390" height="112"><defs>'
@@ -606,6 +643,9 @@ PREMIUM_CSS = """<style>
 [data-testid="stDataFrame"]{border-radius:14px;overflow:hidden;border:1px solid var(--line)}
 [data-testid="stExpander"]{border:1px solid var(--line) !important;border-radius:14px !important;background:#fff}
 [data-testid="stAlert"]{border-radius:14px}
+.st-key-watchbox{position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden}
+.warnbar{margin:8px 0 12px;padding:10px 16px;border-radius:12px;background:#fff4d6;border:1px solid #e9c46a;color:#7a4b0b}
+.warnbar.bad{background:#fde8e8;border-color:#e08b8b;color:#8a1c1c}
 /* small screens */
 @media (max-width:768px){.block-container{padding:.8rem 1rem 2rem !important}.hero h1{font-size:1.7rem !important}.pill b{font-size:1.2rem}.qtext{font-size:1.2rem !important}}
 </style>"""
@@ -733,6 +773,7 @@ def instructions():
 <li><b>Clear</b> removes your selected answer for the current question.</li>
 <li>A small timer shows the time spent on the current question. It feeds your speed analysis after the test.</li>
 <li>Keep this page open during the test. If it refreshes by accident, open the <b>same web address</b> again (it ends with <i>?sid=…</i>) and click <b>Resume</b>. The clock keeps running while you are away.</li>
+<li><b>Do not switch tabs or windows.</b> Every time you leave this page and come back it is counted. At <b>{FLAG_AT} switches your exam is flagged</b>, and the flag is saved with your result.</li>
 <li>Click <b>Submit test</b> and confirm to finish early. You will then see your score, topic analysis and a downloadable report.</li></ol>""",
                     unsafe_allow_html=True)
         st.markdown("**Palette colours**")
@@ -814,10 +855,15 @@ if s.submitted:
     c, w, sk = (int((df.Status == x).sum()) for x in ("Correct", "Wrong", "Skipped"))
     score = (c - w * NEG) * MPQ; plain = c * MPQ
     total_t = sum(s.qtime)
-    m = dict(score=score, max=N*MPQ, correct=c, wrong=w, skipped=sk, accuracy=100*c/max(c+w, 1), total_time=total_t, neg=NEG)
+    m = dict(score=score, max=N*MPQ, correct=c, wrong=w, skipped=sk, accuracy=100*c/max(c+w, 1), total_time=total_t, neg=NEG,
+             switches=s.get("tab_switches", 0), flagged=bool(s.get("flagged")), switch_log=s.get("switch_log", []))
     if not s.saved:
         save_attempt(exam["code"], m, det, s.name); s.saved = True
     hero(f"📊 Result – {html.escape(s.name)}", f"{html.escape(exam['title'])} · {datetime.now():%d %b %Y}", trains=False)
+    if m["flagged"]:
+        st.markdown(f"<div class='warnbar bad'>🚩 <b>This attempt is FLAGGED.</b> You left the exam tab {m['switches']} times (limit {FLAG_AT}). At: {', '.join(m['switch_log'])}</div>", unsafe_allow_html=True)
+    elif m["switches"]:
+        st.markdown(f"<div class='warnbar'>⚠ You left the exam tab {m['switches']} time(s). The flag limit is {FLAG_AT}.</div>", unsafe_allow_html=True)
     k = st.columns(4)
     k[0].metric("Score", f"{score:.2f} / {N*MPQ}"); k[1].metric("Correct", c); k[2].metric("Wrong", w); k[3].metric("Skipped", sk)
     k = st.columns(3)
@@ -864,7 +910,7 @@ if s.submitted:
     d1.download_button("⬇ CSV report", rep.to_csv(index=False).encode("utf-8-sig"), f"{exam['code']}_report.csv", "text/csv", width="stretch")
     try:
         summ = (f"Score {score:.2f}/{N*MPQ} | Correct {c} | Wrong {w} | Skipped {sk} | Accuracy {m['accuracy']:.1f}% | "
-                f"Total time {fmt(total_t)} | Avg {total_t/N:.1f}s/question | Negative marking {NEG:.2f}")
+                f"Total time {fmt(total_t)} | Avg {total_t/N:.1f}s/question | Negative marking {NEG:.2f}" + (f" | FLAGGED: left the exam tab {m['switches']} times" if m["flagged"] else ""))
         d2.download_button("⬇ PDF report", make_pdf(f'{exam["title"]} - {s.name}', summ, sec, g, det), f"{exam['code']}_report.pdf",
                            "application/pdf", width="stretch")
     except ImportError:
@@ -903,6 +949,9 @@ def timers():
     st.markdown(f"""<div style="text-align:right"><span class="pill {'low' if left < 300 else ''}"><b>{fmt(left)}</b><span>TIME LEFT</span></span>
       <span class="pill"><b>{int(qt)}s</b><span>THIS QUESTION</span></span></div>""", unsafe_allow_html=True)
 
+with st.container(key="watchbox"):                      # invisible: hidden button + browser script
+    st.button("tab", key="tabswitch_btn", on_click=record_switch)
+    _embed(WATCH_HTML, 1)
 top = st.columns([3, 2, 0.9, 1.1], vertical_alignment="center")
 top[0].markdown(f"""<div class="topbar" style="margin:0"><div><div class="t">🚆 {html.escape(exam.get('title', 'ALP CBT-1 Mock'))}</div>
   <div class="s">👤 {html.escape(s.name)} · {N} questions · {exam['duration_minutes']} min · negative marking {'1/3' if abs(NEG-NEG_RRB)<.01 else ('off' if not NEG else f'{NEG:.2f}')}</div></div></div>""", unsafe_allow_html=True)
@@ -911,6 +960,11 @@ with top[2]: fs_button()
 if top[3].button("✔ Submit test", key="submit_top", width="stretch"):
     s.confirm = True
 
+n_sw = s.get("tab_switches", 0)
+if n_sw and s.get("flagged"):
+    st.markdown(f"<div class='warnbar bad'>🚩 <b>Exam flagged.</b> You left this tab {n_sw} times (limit {FLAG_AT}). This attempt will be marked as flagged.</div>", unsafe_allow_html=True)
+elif n_sw:
+    st.markdown(f"<div class='warnbar'>⚠ <b>Tab switch detected ({n_sw}/{FLAG_AT}).</b> Stay on this page. At {FLAG_AT} switches your exam will be flagged.</div>", unsafe_allow_html=True)
 done = len(s.answers)
 st.markdown(f"<div class='prog'><div style='width:{100*done/N:.0f}%'></div></div>"
             f"<div class='progtxt'>{done} of {N} answered · {len(s.marked)} marked for review</div>", unsafe_allow_html=True)
