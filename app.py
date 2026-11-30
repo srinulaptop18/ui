@@ -128,7 +128,7 @@ def conn():
     c.execute("CREATE TABLE IF NOT EXISTS progress2(sid TEXT PRIMARY KEY, saved REAL, data TEXT)")
     try: c.execute("ALTER TABLE attempts ADD COLUMN name TEXT")
     except sqlite3.OperationalError: pass
-    for col, typ in (("switches", "INT"), ("flagged", "INT"), ("switch_log", "TEXT")):
+    for col, typ in (("switches", "INT"), ("flagged", "INT"), ("switch_log", "TEXT"), ("submit_reason", "TEXT")):
         try: c.execute(f"ALTER TABLE attempts ADD COLUMN {col} {typ}")
         except sqlite3.OperationalError: pass
     return c
@@ -159,9 +159,9 @@ def list_exams():
 
 def save_attempt(code, m, detail, name):
     with conn() as c:
-        c.execute("INSERT INTO attempts(code,ts,score,maxscore,correct,wrong,skipped,accuracy,total_time,neg,detail,name,switches,flagged,switch_log) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO attempts(code,ts,score,maxscore,correct,wrong,skipped,accuracy,total_time,neg,detail,name,switches,flagged,switch_log,submit_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (code, datetime.now().strftime("%Y-%m-%d %H:%M"), m["score"], m["max"], m["correct"], m["wrong"], m["skipped"],
-                   m["accuracy"], m["total_time"], m["neg"], json.dumps(detail), name, int(m.get("switches", 0)), int(bool(m.get("flagged"))), json.dumps(m.get("switch_log", []))))
+                   m["accuracy"], m["total_time"], m["neg"], json.dumps(detail), name, int(m.get("switches", 0)), int(bool(m.get("flagged"))), json.dumps(m.get("switch_log", [])), m.get("reason", "manual")))
 
 def analyse(exam, answers, qtime):
     Q = exam["questions"]; target = exam["duration_minutes"] * 60 / len(Q)   # benchmark secs per question
@@ -234,9 +234,9 @@ def inprog_load():
 def inprog_clear():
     with conn() as c: c.execute("DELETE FROM progress2 WHERE sid = ?", (sid(),))
 
-def submit():
+def submit(reason="manual"):          # reason: manual | time | tab
     if not s.submitted:
-        flush(); s.submitted = True; s.end = time.time(); inprog_clear()
+        flush(); s.submitted = True; s.end = time.time(); s.submit_reason = reason; inprog_clear()
 
 def resume(d):
     s.update(exam=d["exam"], answers={int(k): v for k, v in d["answers"].items()}, marked=set(d["marked"]),
@@ -245,7 +245,7 @@ def resume(d):
              tab_switches=d.get("switches", 0), flagged=d.get("flagged", False), switch_log=d.get("switch_log", []), last_switch_t=0.0)
     s.pop("pending", None)
     if time.time() - d["start"] >= d["exam"]["duration_minutes"] * 60:
-        submit()          # time ran out while the page was closed
+        submit("time")          # time ran out while the page was closed
 
 def record_switch():
     """Called when the browser reports that the student left this tab/window and came back."""
@@ -253,7 +253,8 @@ def record_switch():
     s.last_switch_t = time.time()
     s.tab_switches = s.get("tab_switches", 0) + 1
     s.switch_log = list(s.get("switch_log", [])) + [datetime.now().strftime("%H:%M:%S")]
-    if s.tab_switches >= FLAG_AT: s.flagged = True
+    if s.tab_switches >= FLAG_AT:
+        s.flagged = True; submit("tab")        # limit reached: flag the attempt and submit it automatically
 
 def save_answer(i):
     v = s.get(f"opt{i}")
@@ -306,8 +307,8 @@ def _progress(att):
         weak = t[(t.Questions >= 3) & (t["Accuracy %"] < 50)].topic.tolist()
         st.error("Persistently weak (<50%, 3+ questions): " + (", ".join(weak) or "none"))
         st.subheader("History")
-        real["Flag"] = real["flagged"].fillna(0).astype(int).map({1: "🚩 Flagged"}).fillna("") if "flagged" in real else ""
-        st.dataframe(real[["ts", "code", "score", "maxscore", "correct", "wrong", "skipped", "accuracy", "Flag"]].iloc[::-1],
+        real["Proctoring"] = real["flagged"].map(lambda v: "—" if pd.isna(v) else ("🚩 Flagged" if v == 1 else "✔ Clean")) if "flagged" in real else "—"
+        st.dataframe(real[["ts", "code", "score", "maxscore", "correct", "wrong", "skipped", "accuracy", "Proctoring"]].iloc[::-1],
                      width="stretch", hide_index=True)
     latest = {}
     for dj in att.detail:                       # latest result per question wins
@@ -350,6 +351,19 @@ window.addEventListener('pagehide', () => d.removeEventListener('fullscreenchang
 def _embed(page, height):
     if hasattr(st, "iframe"): st.iframe(page, height=height)       # newer Streamlit
     else: components.html(page, height=height)                       # older Streamlit
+
+REASONS = {"manual": "Submitted by the candidate", "time": "Auto-submitted: time was up", "tab": "Auto-submitted: tab-switch limit reached"}
+
+def proctor_card(m):
+    bad, n = m["flagged"], m["switches"]
+    sub = (f"The candidate left the exam tab {n} times (limit {FLAG_AT}). The exam was submitted automatically and flagged for review."
+           if bad else ("No violations were detected during this attempt." if not n else f"{n} tab switch{'es' if n != 1 else ''} detected, below the flag limit of {FLAG_AT}."))
+    times = ", ".join(m["switch_log"]) if m["switch_log"] else "None"
+    st.markdown(f"<div class='pcard {'bad' if bad else 'ok'}'><div class='pc-badge'>{'🚩' if bad else '🛡'}</div>"
+                f"<div class='pc-main'><div class='pc-title'>PROCTORED · {'FLAGGED' if bad else 'CLEAN'}</div><div class='pc-sub'>{sub}</div></div>"
+                f"<div class='pc-stats'><div><small>TAB SWITCHES</small><b>{n} / {FLAG_AT}</b></div>"
+                f"<div><small>SUBMISSION</small><b>{REASONS.get(m['reason'], REASONS['manual'])}</b></div>"
+                f"<div><small>SWITCH TIMES</small><b>{times}</b></div></div></div>", unsafe_allow_html=True)
 
 def fs_button():
     _embed(FS_HTML, 46)
@@ -646,13 +660,44 @@ PREMIUM_CSS = """<style>
 .st-key-watchbox{position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden}
 .warnbar{margin:8px 0 12px;padding:10px 16px;border-radius:12px;background:#fff4d6;border:1px solid #e9c46a;color:#7a4b0b}
 .warnbar.bad{background:#fde8e8;border-color:#e08b8b;color:#8a1c1c}
+.proctor{display:flex;align-items:center;gap:14px;padding:12px 18px;border-radius:16px;margin:8px 0 14px;border:1px solid #e9c46a;background:linear-gradient(90deg,#fff4d6,#fffaf0);box-shadow:0 6px 18px rgba(201,162,74,.18)}
+.proctor.danger{border-color:#e08b8b;background:linear-gradient(90deg,#fde8e8,#fff6f6);animation:shake .5s}
+.proctor .pi{flex:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-size:1.2rem;background:#fff;box-shadow:0 0 0 2px #e9c46a}
+.proctor.danger .pi{box-shadow:0 0 0 2px #e08b8b}
+.proctor b{display:block;color:#7a4b0b}.proctor.danger b{color:#8a1c1c}.proctor .t{font-size:.88rem;color:#6b5a3a}
+.pips{margin-left:auto;display:flex;gap:6px}.pips i{width:14px;height:14px;border-radius:50%;border:2px solid #c9a24a}.pips i.on{background:#c9a24a}
+.proctor.danger .pips i{border-color:#a4262c}.proctor.danger .pips i.on{background:#a4262c}
+@keyframes shake{20%{transform:translateX(-6px)}40%{transform:translateX(6px)}60%{transform:translateX(-4px)}80%{transform:translateX(4px)}}
+.pchip{display:inline-block;margin-left:10px;padding:1px 10px;border-radius:999px;font-size:.66rem;font-weight:700;letter-spacing:.1em;background:rgba(46,125,50,.28);color:#b9f0c6;border:1px solid rgba(185,240,198,.5)}
+.pchip.pc1{background:rgba(233,196,106,.22);color:#ffe29a;border-color:rgba(255,226,154,.5)}.pchip.pc2{background:rgba(224,80,80,.28);color:#ffb3b3;border-color:rgba(255,179,179,.5)}
+.pcard{display:flex;flex-wrap:wrap;align-items:center;gap:14px 22px;padding:18px 22px;border-radius:18px;margin:6px 0 18px;background:#fff;border:1px solid var(--line);border-left:6px solid var(--emerald);box-shadow:0 8px 26px rgba(11,37,69,.08)}
+.pcard.bad{border-left-color:var(--crimson);background:linear-gradient(90deg,#fff3f3,#fff)}
+.pc-badge{flex:none;width:54px;height:54px;border-radius:50%;display:grid;place-items:center;font-size:1.6rem;background:#e4f3ea}.pcard.bad .pc-badge{background:#fde1e1}
+.pc-main{flex:1;min-width:240px}.pc-title{font:700 1.15rem 'Playfair Display',Georgia,serif;letter-spacing:.05em;color:var(--emerald)}.pcard.bad .pc-title{color:var(--crimson)}
+.pc-sub{color:var(--muted);font-size:.92rem;margin-top:2px}
+.pc-stats{display:flex;gap:10px;flex-wrap:wrap}.pc-stats div{background:#faf6ea;border:1px solid var(--line);border-radius:12px;padding:8px 14px;min-width:120px}
+.pc-stats small{display:block;font-size:.6rem;letter-spacing:.14em;color:var(--muted)}.pc-stats b{color:var(--navy);font-size:.92rem}
+.st-key-home_top button{background:linear-gradient(135deg,#0b2545,#13315c) !important;color:#f6e9c5 !important;border:1px solid rgba(201,162,74,.7) !important;border-radius:12px !important;font-weight:700;min-height:2.6rem}
+.verdict{background:linear-gradient(135deg,#0b2545,#13315c);color:#fff;border-radius:20px;padding:22px 28px;margin:4px 0 12px;border:1px solid rgba(201,162,74,.6);box-shadow:0 14px 34px rgba(11,37,69,.25)}
+.vscore small{display:block;letter-spacing:.18em;color:#aebbd0;font-size:.72rem}
+.vscore b{font:700 3.2rem/1.1 'Playfair Display',Georgia,serif;color:#f6e9c5}.vscore span{color:#cbd5e1;font-size:1.05rem}
+.vbar{height:8px;border-radius:99px;background:rgba(255,255,255,.15);margin:12px 0}.vbar div{height:100%;border-radius:99px;background:linear-gradient(90deg,#c9a24a,#f6e9c5)}
+.vchips span{display:inline-block;margin:2px 8px 2px 0;padding:4px 14px;border-radius:999px;font-size:.85rem;font-weight:600;background:rgba(255,255,255,.1);color:#e2e8f0}
+.vchips .ok{color:#b9f0c6}.vchips .no{color:#ffb3b3}.vchips .sk{color:#ffe29a}
 /* small screens */
 @media (max-width:768px){.block-container{padding:.8rem 1rem 2rem !important}.hero h1{font-size:1.7rem !important}.pill b{font-size:1.2rem}.qtext{font-size:1.2rem !important}}
 </style>"""
 st.markdown(PREMIUM_CSS, unsafe_allow_html=True)
 
-def hero(title, sub, trains=True):
-    _, c = st.columns([9, 1.2])
+def go_home():
+    s.clear()
+
+def hero(title, sub, trains=True, home=False):
+    if home:
+        hc, _, c = st.columns([1.5, 7.5, 1.2], vertical_alignment="center")
+        hc.button("🏠 Home", key="home_top", on_click=go_home, width="stretch")
+    else:
+        _, c = st.columns([9, 1.2])
     with c: fs_button()
     if not trains:
         st.markdown(f"<div class='hero slim'><div class='htxt'><h1>{title}</h1><p>{sub}</p></div></div>", unsafe_allow_html=True); return
@@ -773,7 +818,7 @@ def instructions():
 <li><b>Clear</b> removes your selected answer for the current question.</li>
 <li>A small timer shows the time spent on the current question. It feeds your speed analysis after the test.</li>
 <li>Keep this page open during the test. If it refreshes by accident, open the <b>same web address</b> again (it ends with <i>?sid=…</i>) and click <b>Resume</b>. The clock keeps running while you are away.</li>
-<li><b>Do not switch tabs or windows.</b> Every time you leave this page and come back it is counted. At <b>{FLAG_AT} switches your exam is flagged</b>, and the flag is saved with your result.</li>
+<li><b>Do not switch tabs or windows.</b> Every time you leave this page and come back it is counted. At <b>{FLAG_AT} switches your exam is submitted automatically and flagged</b>; the flag is shown on your result.</li>
 <li>Click <b>Submit test</b> and confirm to finish early. You will then see your score, topic analysis and a downloadable report.</li></ol>""",
                     unsafe_allow_html=True)
         st.markdown("**Palette colours**")
@@ -855,17 +900,16 @@ if s.submitted:
     c, w, sk = (int((df.Status == x).sum()) for x in ("Correct", "Wrong", "Skipped"))
     score = (c - w * NEG) * MPQ; plain = c * MPQ
     total_t = sum(s.qtime)
-    m = dict(score=score, max=N*MPQ, correct=c, wrong=w, skipped=sk, accuracy=100*c/max(c+w, 1), total_time=total_t, neg=NEG,
+    m = dict(reason=s.get("submit_reason", "manual"), score=score, max=N*MPQ, correct=c, wrong=w, skipped=sk, accuracy=100*c/max(c+w, 1), total_time=total_t, neg=NEG,
              switches=s.get("tab_switches", 0), flagged=bool(s.get("flagged")), switch_log=s.get("switch_log", []))
     if not s.saved:
         save_attempt(exam["code"], m, det, s.name); s.saved = True
-    hero(f"📊 Result – {html.escape(s.name)}", f"{html.escape(exam['title'])} · {datetime.now():%d %b %Y}", trains=False)
-    if m["flagged"]:
-        st.markdown(f"<div class='warnbar bad'>🚩 <b>This attempt is FLAGGED.</b> You left the exam tab {m['switches']} times (limit {FLAG_AT}). At: {', '.join(m['switch_log'])}</div>", unsafe_allow_html=True)
-    elif m["switches"]:
-        st.markdown(f"<div class='warnbar'>⚠ You left the exam tab {m['switches']} time(s). The flag limit is {FLAG_AT}.</div>", unsafe_allow_html=True)
-    k = st.columns(4)
-    k[0].metric("Score", f"{score:.2f} / {N*MPQ}"); k[1].metric("Correct", c); k[2].metric("Wrong", w); k[3].metric("Skipped", sk)
+    hero(f"📊 Result – {html.escape(s.name)}", f"{html.escape(exam['title'])} · {datetime.now():%d %b %Y}", trains=False, home=True)
+    pct = max(0.0, score) / max(N * MPQ, 1) * 100
+    st.markdown(f"<div class='verdict'><div class='vscore'><small>YOUR SCORE</small><b>{score:.2f}</b><span> / {N*MPQ} · {pct:.0f}%</span></div>"
+                f"<div class='vbar'><div style='width:{pct:.0f}%'></div></div>"
+                f"<div class='vchips'><span class='ok'>✔ {c} correct</span><span class='no'>✖ {w} wrong</span><span class='sk'>⏭ {sk} skipped</span></div></div>", unsafe_allow_html=True)
+    proctor_card(m)
     k = st.columns(3)
     k[0].metric("Accuracy (of attempted)", f"{m['accuracy']:.1f}%"); k[1].metric("Total time", fmt(total_t))
     k[2].metric("Avg time / question", f"{total_t/N:.1f}s")
@@ -910,7 +954,7 @@ if s.submitted:
     d1.download_button("⬇ CSV report", rep.to_csv(index=False).encode("utf-8-sig"), f"{exam['code']}_report.csv", "text/csv", width="stretch")
     try:
         summ = (f"Score {score:.2f}/{N*MPQ} | Correct {c} | Wrong {w} | Skipped {sk} | Accuracy {m['accuracy']:.1f}% | "
-                f"Total time {fmt(total_t)} | Avg {total_t/N:.1f}s/question | Negative marking {NEG:.2f}" + (f" | FLAGGED: left the exam tab {m['switches']} times" if m["flagged"] else ""))
+                f"Total time {fmt(total_t)} | Avg {total_t/N:.1f}s/question | Negative marking {NEG:.2f}" + f" | Proctoring: {'FLAGGED (' + str(m['switches']) + ' tab switches, auto-submitted)' if m['flagged'] else 'clean'}")
         d2.download_button("⬇ PDF report", make_pdf(f'{exam["title"]} - {s.name}', summ, sec, g, det), f"{exam['code']}_report.pdf",
                            "application/pdf", width="stretch")
     except ImportError:
@@ -934,8 +978,7 @@ if s.submitted:
             st.write(f"**Your answer:** {d['options'][d['user']] if d['user'] is not None else 'Not attempted'}")
             st.write(f"**Correct answer:** {d['options'][d['answer']]}")
             st.info(d["explanation"])
-    if st.button("Back to start"):
-        s.clear(); st.rerun()
+    st.button("🏠 Back to Home", key="home_bottom", on_click=go_home)
     st.stop()
 
 # ---------------- exam screen ----------------
@@ -944,27 +987,30 @@ inprog_save()      # every interaction is saved, so a refresh can be resumed
 def timers():
     left = DUR - (time.time() - s.start)
     if left <= 0:
-        submit(); st.rerun()
+        submit("time"); st.rerun()
     qt = s.qtime[s.cur] + time.time() - s.last
     st.markdown(f"""<div style="text-align:right"><span class="pill {'low' if left < 300 else ''}"><b>{fmt(left)}</b><span>TIME LEFT</span></span>
       <span class="pill"><b>{int(qt)}s</b><span>THIS QUESTION</span></span></div>""", unsafe_allow_html=True)
 
+n_sw = s.get("tab_switches", 0)
 with st.container(key="watchbox"):                      # invisible: hidden button + browser script
     st.button("tab", key="tabswitch_btn", on_click=record_switch)
     _embed(WATCH_HTML, 1)
 top = st.columns([3, 2, 0.9, 1.1], vertical_alignment="center")
 top[0].markdown(f"""<div class="topbar" style="margin:0"><div><div class="t">🚆 {html.escape(exam.get('title', 'ALP CBT-1 Mock'))}</div>
-  <div class="s">👤 {html.escape(s.name)} · {N} questions · {exam['duration_minutes']} min · negative marking {'1/3' if abs(NEG-NEG_RRB)<.01 else ('off' if not NEG else f'{NEG:.2f}')}</div></div></div>""", unsafe_allow_html=True)
+  <div class="s">👤 {html.escape(s.name)} · {N} questions · {exam['duration_minutes']} min · negative marking {'1/3' if abs(NEG-NEG_RRB)<.01 else ('off' if not NEG else f'{NEG:.2f}')}<span class='pchip pc{min(n_sw, 2)}'>🛡 PROCTORED · {n_sw}/{FLAG_AT}</span></div></div></div>""", unsafe_allow_html=True)
 with top[1]: timers()
 with top[2]: fs_button()
 if top[3].button("✔ Submit test", key="submit_top", width="stretch"):
     s.confirm = True
 
-n_sw = s.get("tab_switches", 0)
-if n_sw and s.get("flagged"):
-    st.markdown(f"<div class='warnbar bad'>🚩 <b>Exam flagged.</b> You left this tab {n_sw} times (limit {FLAG_AT}). This attempt will be marked as flagged.</div>", unsafe_allow_html=True)
-elif n_sw:
-    st.markdown(f"<div class='warnbar'>⚠ <b>Tab switch detected ({n_sw}/{FLAG_AT}).</b> Stay on this page. At {FLAG_AT} switches your exam will be flagged.</div>", unsafe_allow_html=True)
+if n_sw:
+    left = FLAG_AT - n_sw; danger = left <= 1
+    title = "Final warning: the next tab switch submits your exam" if danger else "Tab switch detected"
+    text = (f"Warning {n_sw} of {FLAG_AT}. Stay on this page. At {FLAG_AT} switches your exam is <b>submitted automatically and flagged</b>."
+            if not danger else f"Tab switches: {n_sw} of {FLAG_AT}. Your exam will be submitted automatically and flagged.")
+    pips = "".join(f"<i class='{'on' if k < n_sw else ''}'></i>" for k in range(FLAG_AT))
+    st.markdown(f"<div class='proctor {'danger' if danger else ''}'><div class='pi'>{'🚨' if danger else '⚠'}</div><div><b>{title}</b><span class='t'>{text}</span></div><div class='pips'>{pips}</div></div>", unsafe_allow_html=True)
 done = len(s.answers)
 st.markdown(f"<div class='prog'><div style='width:{100*done/N:.0f}%'></div></div>"
             f"<div class='progtxt'>{done} of {N} answered · {len(s.marked)} marked for review</div>", unsafe_allow_html=True)
