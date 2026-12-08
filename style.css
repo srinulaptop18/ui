@@ -258,3 +258,4 @@ div[role="radiogroup"] label:hover{transform:translateX(4px)}
 .st-key-authbox{border-top:3px solid var(--gold) !important}
 .kbd{margin-top:10px;color:var(--muted);font-size:.85rem}
 .kbd kbd{background:#fff;border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 7px;font:600 .8rem 'Share Tech Mono',monospace;color:var(--navy)}
+.announce{margin:4px 0 14px;padding:12px 18px;border-radius:14px;background:linear-gradient(90deg,#fff3d0,#fffaf0);border:1px solid #e9c46a;color:#6b4e10;font-weight:600}
