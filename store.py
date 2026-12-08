@@ -26,12 +26,20 @@ users = Table("users", _md, Column("id", Integer, primary_key=True, autoincremen
               Column("created", Float), Column("fails", Integer, default=0), Column("locked_until", Float, default=0))
 sessions = Table("sessions", _md, Column("sid", String(64), primary_key=True), Column("user_id", Integer), Column("seen", Float))
 inprog = Table("inprog", _md, Column("key", String(100), primary_key=True), Column("saved", Float), Column("exam", Text), Column("state", Text))
-ATTEMPT_COLS = {"user_id": "INTEGER", "name": "TEXT", "switches": "INTEGER", "flagged": "INTEGER", "switch_log": "TEXT", "submit_reason": "TEXT"}
+ATTEMPT_COLS = {"user_id": "INTEGER", "name": "TEXT", "switches": "INTEGER", "flagged": "INTEGER", "switch_log": "TEXT", "submit_reason": "TEXT", "admin_note": "TEXT"}
 attempts = Table("attempts", _md, Column("id", Integer, primary_key=True, autoincrement=True), Column("code", Text), Column("ts", Text),
                  Column("score", Float), Column("maxscore", Float), Column("correct", Integer), Column("wrong", Integer),
                  Column("skipped", Integer), Column("accuracy", Float), Column("total_time", Float), Column("neg", Float),
                  Column("detail", Text), Column("name", Text), Column("switches", Integer), Column("flagged", Integer),
-                 Column("switch_log", Text), Column("submit_reason", Text), Column("user_id", Integer))
+                 Column("switch_log", Text), Column("submit_reason", Text), Column("user_id", Integer), Column("admin_note", Text))
+settings = Table("settings", _md, Column("key", String(60), primary_key=True), Column("value", Text))
+audit = Table("audit", _md, Column("id", Integer, primary_key=True, autoincrement=True), Column("ts", Float), Column("action", Text), Column("detail", Text))
+exams = Table("exams", _md, Column("code", String(60), primary_key=True), Column("title", Text), Column("questions", Integer),
+              Column("minutes", Integer), Column("created", Float), Column("data", Text))
+
+ADMIN_UID, ADMIN_TTL = -1, 2 * 3600              # an admin session is a session whose user id is -1; it lasts 2 hours of inactivity
+ADMIN_MAX_FAILS, ADMIN_LOCK = 8, 300
+DEFAULT_SETTINGS = {"flag_limit": 3, "auto_submit": True, "registrations_open": True, "announcement": "", "hidden_exams": []}
 
 
 def normalise_url(url):
@@ -167,3 +175,140 @@ class Store:
 
     def inprog_clear(self, key):
         with self.engine.begin() as c: c.execute(text("DELETE FROM inprog WHERE key = :k"), {"k": key})
+
+    # ======================= admin =======================
+    # ---------- settings ----------
+    def get_settings(self):
+        d = dict(DEFAULT_SETTINGS)
+        with self.engine.connect() as c:
+            for k, v in c.execute(text("SELECT key, value FROM settings")).all():
+                if k in DEFAULT_SETTINGS:
+                    try: d[k] = json.loads(v)
+                    except ValueError: pass
+        return d
+
+    def _put(self, c, key, value):
+        c.execute(text("INSERT INTO settings(key, value) VALUES(:k, :v) ON CONFLICT(key) DO UPDATE SET value = excluded.value"), {"k": key, "v": json.dumps(value)})
+
+    def set_setting(self, key, value):
+        with self.engine.begin() as c: self._put(c, key, value)
+
+    # ---------- admin sign-in protection and sessions ----------
+    def admin_locked(self):
+        with self.engine.connect() as c:
+            r = c.execute(text("SELECT value FROM settings WHERE key = '_admin_locked'")).first()
+        left = (json.loads(r[0]) if r else 0) - time.time()
+        return int(left) + 1 if left > 0 else 0
+
+    def admin_fail(self):
+        with self.engine.begin() as c:
+            r = c.execute(text("SELECT value FROM settings WHERE key = '_admin_fails'")).first()
+            n = (json.loads(r[0]) if r else 0) + 1
+            if n >= ADMIN_MAX_FAILS: self._put(c, "_admin_locked", time.time() + ADMIN_LOCK); n = 0
+            self._put(c, "_admin_fails", n)
+
+    def admin_ok(self):
+        with self.engine.begin() as c: self._put(c, "_admin_fails", 0)
+
+    def is_admin_session(self, sid):
+        now = time.time()
+        with self.engine.begin() as c:
+            r = c.execute(text("SELECT 1 FROM sessions WHERE sid = :s AND user_id = :a AND seen > :cut"), {"s": sid, "a": ADMIN_UID, "cut": now - ADMIN_TTL}).first()
+            if r: c.execute(text("UPDATE sessions SET seen = :t WHERE sid = :s"), {"t": now, "s": sid})
+        return bool(r)
+
+    # ---------- activity log ----------
+    def log(self, action, detail=""):
+        with self.engine.begin() as c: c.execute(audit.insert().values(ts=time.time(), action=action, detail=detail))
+
+    def audit_df(self, limit=200):
+        with self.engine.connect() as c:
+            df = pd.read_sql_query(text("SELECT ts, action, detail FROM audit ORDER BY id DESC LIMIT :n"), c, params={"n": limit})
+        df["when"] = df.ts.map(lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S"))
+        return df[["when", "action", "detail"]]
+
+    # ---------- students ----------
+    def students_summary(self):
+        sql = """SELECT u.id, u.name, u.created, u.fails, u.locked_until, COUNT(a.id) AS attempts,
+                        AVG(a.score * 100.0 / NULLIF(a.maxscore, 0)) AS avg_pct, MAX(a.score * 100.0 / NULLIF(a.maxscore, 0)) AS best_pct,
+                        COALESCE(SUM(a.flagged), 0) AS flagged, MAX(a.ts) AS last_ts
+                 FROM users u LEFT JOIN attempts a ON a.user_id = u.id AND a.code <> 'PRACTICE'
+                 GROUP BY u.id, u.name, u.created, u.fails, u.locked_until ORDER BY u.name"""
+        with self.engine.connect() as c: df = pd.read_sql_query(text(sql), c)
+        for col in ("avg_pct", "best_pct"): df[col] = pd.to_numeric(df[col], errors="coerce")      # students with no tests have no average
+        df["joined"] = df.created.map(lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d"))
+        df["locked"] = df.locked_until.fillna(0) > time.time()
+        return df
+
+    def set_pin_id(self, user_id, pin):
+        if not PIN_RE.match(pin or ""): return "The PIN must be 4 to 8 digits."
+        salt = secrets.token_bytes(16)
+        with self.engine.begin() as c:
+            n = c.execute(users.update().where(users.c.id == user_id).values(salt=salt.hex(), pin_hash=_hash(pin, salt), fails=0, locked_until=0)).rowcount
+        return None if n else "No such student."
+
+    def unlock(self, user_id):
+        with self.engine.begin() as c: c.execute(users.update().where(users.c.id == user_id).values(fails=0, locked_until=0))
+
+    def delete_student(self, user_id):
+        with self.engine.begin() as c:
+            for sql in ("DELETE FROM attempts WHERE user_id = :u", "DELETE FROM sessions WHERE user_id = :u", "DELETE FROM users WHERE id = :u"):
+                c.execute(text(sql), {"u": user_id})
+            c.execute(text("DELETE FROM inprog WHERE key LIKE :p"), {"p": f"{user_id}-%"})
+
+    # ---------- attempts (all students) ----------
+    def all_attempts(self, limit=5000):
+        sql = """SELECT id, user_id, name, code, ts, score, maxscore, accuracy, total_time, correct, wrong, skipped,
+                        flagged, switches, submit_reason, admin_note FROM attempts ORDER BY id DESC LIMIT :n"""
+        with self.engine.connect() as c: df = pd.read_sql_query(text(sql), c, params={"n": limit})
+        df["pct"] = (100 * df.score / df.maxscore.where(df.maxscore > 0)).round(1)
+        return df
+
+    def attempt_row(self, attempt_id):
+        with self.engine.connect() as c:
+            r = c.execute(attempts.select().where(attempts.c.id == attempt_id)).mappings().first()
+        return dict(r) if r else None
+
+    def delete_attempt(self, attempt_id):
+        with self.engine.begin() as c: c.execute(text("DELETE FROM attempts WHERE id = :i"), {"i": attempt_id})
+
+    def dismiss_flag(self, attempt_id, note):
+        with self.engine.begin() as c:
+            c.execute(attempts.update().where(attempts.c.id == attempt_id).values(flagged=0, admin_note=note or "flag dismissed by admin"))
+
+    def purge_attempts(self):
+        with self.engine.begin() as c: return c.execute(text("DELETE FROM attempts")).rowcount
+
+    def question_stats(self, code):
+        """How every question of one exam went across all students (hardest first)."""
+        with self.engine.connect() as c: rows = c.execute(text("SELECT detail FROM attempts WHERE code = :c AND detail IS NOT NULL"), {"c": code}).all()
+        recs = []
+        for (dj,) in rows:
+            try: det = json.loads(dj)
+            except ValueError: continue
+            for d in det: recs.append(dict(question=d.get("question", ""), topic=d.get("topic", ""), status=d.get("Status", ""), time=d.get("time", 0)))
+        if not recs: return pd.DataFrame(columns=["Question", "Topic", "Answered", "Correct %", "Skipped %", "Avg time s"])
+        df = pd.DataFrame(recs); g = df.groupby(["question", "topic"])
+        out = g.agg(Answered=("status", "count"), correct=("status", lambda x: (x == "Correct").mean() * 100),
+                    skipped=("status", lambda x: (x == "Skipped").mean() * 100), t=("time", "mean")).reset_index()
+        out = out.rename(columns={"question": "Question", "topic": "Topic", "correct": "Correct %", "skipped": "Skipped %", "t": "Avg time s"}).round(1)
+        return out.sort_values(["Correct %", "Answered"]).reset_index(drop=True)
+
+    # ---------- exams stored in the database (so an admin can add one without touching GitHub) ----------
+    def exam_put(self, code, raw, title, n_questions, minutes):
+        with self.engine.begin() as c:
+            c.execute(text("""INSERT INTO exams(code, title, questions, minutes, created, data) VALUES(:c, :t, :q, :m, :n, :d)
+                              ON CONFLICT(code) DO UPDATE SET title = excluded.title, questions = excluded.questions, minutes = excluded.minutes,
+                              created = excluded.created, data = excluded.data"""),
+                      {"c": code, "t": title, "q": n_questions, "m": minutes, "n": time.time(), "d": json.dumps(raw)})
+
+    def exam_list(self):
+        with self.engine.connect() as c: rows = c.execute(text("SELECT code, title, questions, minutes FROM exams ORDER BY code")).all()
+        return [dict(code=r[0], title=r[1] or "", questions=r[2] or 0, minutes=r[3] or 60) for r in rows]
+
+    def exam_get(self, code):
+        with self.engine.connect() as c: r = c.execute(text("SELECT data FROM exams WHERE lower(code) = lower(:c)"), {"c": code}).first()
+        return json.loads(r[0]) if r else None
+
+    def exam_delete(self, code):
+        with self.engine.begin() as c: c.execute(text("DELETE FROM exams WHERE code = :c"), {"c": code})
