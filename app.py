@@ -1,5 +1,5 @@
 """RRB ALP CBT-1 mock test, premium edition. Run: streamlit run app.py"""
-import base64, html, json, math, os, uuid, random, re, time
+import base64, hmac, html, json, math, os, uuid, random, re, time
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
@@ -7,6 +7,7 @@ import inspect
 import streamlit as st
 import streamlit.components.v1 as components
 
+import admin
 import store
 
 ROOT = Path(__file__).parent
@@ -15,7 +16,7 @@ CODE_RE = re.compile(r"^[A-Za-z0-9_\-]{2,60}$")   # letters, digits, - and _ onl
 NEG_RRB = 1 / 3
 SHORT = {"Mathematics": "Maths", "General Science": "Science", "General Awareness": "GA"}
 s = st.session_state
-FLAG_AT = 3          # tab switches that flag an exam
+FLAG_AT = 3          # default; the real value comes from the admin settings (set again below)
 RADIO_KW = {"width": "stretch"} if "width" in inspect.signature(st.radio).parameters else {}   # full-width answer cards
 st.set_page_config(page_title="RRB ALP CBT-1 Mock", layout="wide", initial_sidebar_state="collapsed")
 
@@ -82,47 +83,72 @@ def find_exam(code):
     for f, _ in exam_files():
         if f.stem.lower() == code.lower(): return f
 
-def load_exam(code):
-    if not CODE_RE.match(code):
-        return None, "Code can contain only letters, numbers, - and _ (e.g. TECH-20260313-S1)."
-    f = find_exam(code)
-    if not f:
-        return None, "No exam found for this code. Pick one from the available exams below."
-    try:
-        return normalize(json.loads(f.read_text(encoding="utf-8-sig")), f.stem), None
-    except (ValueError, json.JSONDecodeError) as e:
-        return None, f"Exam file problem: {e}"
-
 # ---------------- storage and accounts (store.py) ----------------
+def _secret(name):
+    try: v = st.secrets.get(name)
+    except Exception: v = None
+    return v or os.environ.get(name)
+
+ADMIN_PW = _secret("ADMIN_PASSWORD")            # set in Streamlit Secrets; without it the admin area is switched off
+
 @st.cache_resource
 def get_store():
     """Hosted Postgres if a DATABASE_URL secret exists, otherwise a local SQLite file."""
-    url = None
-    try: url = st.secrets.get("DATABASE_URL")
-    except Exception: pass
-    return store.Store(url or os.environ.get("DATABASE_URL") or f"sqlite:///{ROOT / 'history.db'}")
+    return store.Store(_secret("DATABASE_URL") or f"sqlite:///{ROOT / 'history.db'}")
 
 try:
     STORE = get_store()
 except Exception as e:      # never show the connection string
     st.error(f"Could not open the database ({type(e).__name__}). Check the DATABASE_URL secret."); st.stop()
 
-def list_exams():
-    hist = STORE.attempt_stats(s.user["id"])
-    rows = []
-    for f, from_root in sorted(exam_files(), key=lambda t: t[0].stem, reverse=True):
+@st.cache_data(ttl=5, show_spinner=False)
+def _settings_cached():
+    return STORE.get_settings()          # admin settings: flag limit, auto-submit, sign-ups, announcement, hidden exams
+
+def cfg():
+    return _settings_cached()
+
+FLAG_AT = int(cfg()["flag_limit"])
+
+def exam_catalog():
+    """Every exam: stored in the database (added by an admin) or a .json file. A database exam replaces a file with the same code."""
+    rows = {}
+    for f, from_root in exam_files():
         try:
-            raw = json.loads(f.read_text(encoding="utf-8-sig"))
-            qs = raw if isinstance(raw, list) else raw.get("questions", [])
+            raw = json.loads(f.read_text(encoding="utf-8-sig")); qs = raw if isinstance(raw, list) else raw.get("questions", [])
             if from_root and not (isinstance(qs, list) and qs): continue      # other json files in the main folder are not exams
-            dur = 60 if isinstance(raw, list) else raw.get("duration_minutes", 60)
-            title = "" if isinstance(raw, list) else raw.get("title", "")
-            n, best = hist.get(f.stem, (0, None))
-            rows.append({"Code": f.stem, "Questions": len(qs), "Minutes": dur, "Title": title,
-                         "Attempts": n, "Best %": round(best, 1) if best is not None else None})
+            rows[f.stem.lower()] = dict(code=f.stem, questions=len(qs), minutes=60 if isinstance(raw, list) else raw.get("duration_minutes", 60),
+                                        title="" if isinstance(raw, list) else raw.get("title", ""), source="file")
         except (ValueError, OSError, AttributeError):
-            if not from_root:
-                rows.append({"Code": f.stem, "Questions": 0, "Minutes": 0, "Title": "⚠ unreadable file", "Attempts": 0, "Best %": None})
+            if not from_root: rows[f.stem.lower()] = dict(code=f.stem, questions=0, minutes=0, title="⚠ unreadable file", source="file")
+    for e in STORE.exam_list(): rows[e["code"].lower()] = dict(e, source="database")
+    return sorted(rows.values(), key=lambda r: r["code"], reverse=True)
+
+def load_exam(code):
+    if not CODE_RE.match(code):
+        return None, "Code can contain only letters, numbers, - and _ (e.g. TECH-20260313-S1)."
+    nope = "No exam found for this code. Pick one from the available exams below."
+    if code.lower() in {h.lower() for h in cfg()["hidden_exams"]}: return None, nope
+    raw = STORE.exam_get(code)
+    if raw is not None:
+        canon = next((e["code"] for e in STORE.exam_list() if e["code"].lower() == code.lower()), code)
+        try: return normalize(raw, canon), None
+        except ValueError as e: return None, f"Exam problem: {e}"
+    f = find_exam(code)
+    if not f: return None, nope
+    try:
+        return normalize(json.loads(f.read_text(encoding="utf-8-sig")), f.stem), None
+    except (ValueError, json.JSONDecodeError) as e:
+        return None, f"Exam file problem: {e}"
+
+def list_exams():
+    hist = STORE.attempt_stats(s.user["id"]); hidden = {h.lower() for h in cfg()["hidden_exams"]}
+    rows = []
+    for e in exam_catalog():
+        if e["code"].lower() in hidden: continue
+        n, best = hist.get(e["code"], (0, None))
+        rows.append({"Code": e["code"], "Questions": e["questions"], "Minutes": e["minutes"], "Title": e["title"],
+                     "Attempts": n, "Best %": round(best, 1) if best is not None else None})
     return pd.DataFrame(rows)
 
 def analyse(exam, answers, qtime):
@@ -225,7 +251,8 @@ def record_switch():
     s.tab_switches = s.get("tab_switches", 0) + 1
     s.switch_log = list(s.get("switch_log", [])) + [datetime.now().strftime("%H:%M:%S")]
     if s.tab_switches >= FLAG_AT:
-        s.flagged = True; submit("tab")        # limit reached: flag the attempt and submit it automatically
+        s.flagged = True                       # limit reached: flag the attempt ...
+        if cfg()["auto_submit"]: submit("tab")  # ... and submit it automatically, unless the admin turned that off
 
 def save_answer(i):
     v = s.get(f"opt{i}")
@@ -330,7 +357,7 @@ REASONS = {"manual": "Submitted by the candidate", "time": "Auto-submitted: time
 
 def proctor_card(m):
     bad, n = m["flagged"], m["switches"]
-    sub = (f"The candidate left the exam tab {n} times (limit {FLAG_AT}). The exam was submitted automatically and flagged for review."
+    sub = (f"The candidate left the exam tab {n} times (limit {FLAG_AT}). " + ("The exam was submitted automatically and flagged for review." if m["reason"] == "tab" else "The attempt was flagged for review.")
            if bad else ("No violations were detected during this attempt." if not n else f"{n} tab switch{'es' if n != 1 else ''} detected, below the flag limit of {FLAG_AT}."))
     times = ", ".join(m["switch_log"]) if m["switch_log"] else "None"
     st.markdown(f"<div class='pcard {'bad' if bad else 'ok'}'><div class='pc-badge'>{'🚩' if bad else '🛡'}</div>"
@@ -542,10 +569,9 @@ def open_exam(code, neg):
     s.pending = ex; st.rerun()
 
 def upload_panel(neg):
-    """Pick exam .json files from your computer: start them directly and/or save them into exams/."""
+    """Start an exam .json file from your computer. (Adding exams for everyone is done in the admin dashboard.)"""
     with st.container(border=True, key="uploadbox"):
         st.markdown("#### 📤 Upload an exam file")
-        if s.get("flash"): st.success(s.pop("flash"))
         files = st.file_uploader("Choose one or more exam .json files (any layout the app supports)", type=["json"],
                                  accept_multiple_files=True, key="exam_upload")
         for f in files or []:
@@ -557,17 +583,9 @@ def upload_panel(neg):
                 st.error(f"**{f.name}** can't be used: {e}"); continue
             secs = {}
             for q in ex["questions"]: secs[q["section"]] = secs.get(q["section"], 0) + 1
-            exists = find_exam(code)
-            c1, c2, c3 = st.columns([3, 1.3, 1.3], vertical_alignment="center")
+            c1, c3 = st.columns([3, 1.3], vertical_alignment="center")
             c1.markdown(f"✅ **{html.escape(f.name)}** → code `{code}` · **{len(ex['questions'])}** questions · "
                         + ", ".join(f"{a} {b}" for a, b in secs.items()))
-            ow = c1.checkbox("A file with this code exists: overwrite it", key=f"ow_{uid}") if exists else True
-            if c2.button("💾 Save to library", key=f"sv_{uid}", width="stretch"):
-                if not ow: st.warning("Tick overwrite to replace the existing exam.")
-                else:
-                    EXAMS.mkdir(exist_ok=True)
-                    (exists or EXAMS / f"{code}.json").write_bytes(f.getvalue())
-                    s.flash = f"Saved as {code}. It now appears under Choose a test."; st.rerun()
             if c3.button("▶ Start now", key=f"go_{uid}", type="primary", width="stretch"):
                 ex["negative_marking"] = NEG_RRB if neg else 0.0
                 s.pending = ex; st.rerun()
@@ -605,7 +623,7 @@ def instructions():
 <li><b>Clear</b> removes your selected answer for the current question.</li>
 <li>A small timer shows the time spent on the current question. It feeds your speed analysis after the test.</li>
 <li>Keep this page open during the test. If it refreshes by accident, open the <b>same web address</b> again (it ends with <i>?sid=…</i>) and click <b>Resume</b>. The clock keeps running while you are away.</li>
-<li><b>Do not switch tabs or windows.</b> Every time you leave this page and come back it is counted. At <b>{FLAG_AT} switches your exam is submitted automatically and flagged</b>; the flag is shown on your result.</li>
+<li><b>Do not switch tabs or windows.</b> Every time you leave this page and come back it is counted. At <b>{FLAG_AT} switches your exam is {'submitted automatically and ' if cfg()['auto_submit'] else ''}flagged</b>; the flag is shown on your result.</li>
 <li><b>Keyboard shortcuts:</b> press <b>A</b> to <b>D</b> (or <b>1</b> to <b>4</b>) to choose an answer, <b>N</b> for next, <b>P</b> for previous, <b>M</b> to mark for review and <b>X</b> to clear.</li>\n<li>Click <b>Submit test</b> and confirm to finish early. You will then see your score, topic analysis and a downloadable report.</li></ol>""",
                     unsafe_allow_html=True)
         st.markdown("**Palette colours**")
@@ -637,18 +655,40 @@ def login_screen():
                 u, err = STORE.login(nm, pin)
                 if err: st.error(err)
                 else: login_user(u); st.rerun()
-        with t_new, st.form("signup"):
-            nm = st.text_input("Your name", help="This is how you sign in. It must be different from every other student's name.")
-            pin = st.text_input("Choose a PIN (4 to 8 digits)", type="password", max_chars=8)
-            pin2 = st.text_input("Repeat the PIN", type="password", max_chars=8)
-            if st.form_submit_button("Create my account", type="primary", width="stretch"):
-                if pin != pin2: st.error("The two PINs do not match.")
-                else:
-                    u, err = STORE.register(nm, pin)
-                    if err: st.error(err)
-                    else: login_user(u); st.rerun()
-        st.caption("Remember your PIN: there is no reset. Your results are private to your account."
+        with t_new:
+            if not cfg()["registrations_open"]:
+                st.info("New accounts are closed right now. Please ask your teacher.")
+            else:
+                with st.form("signup"):
+                    nm = st.text_input("Your name", help="This is how you sign in. It must be different from every other student's name.")
+                    pin = st.text_input("Choose a PIN (4 to 8 digits)", type="password", max_chars=8)
+                    pin2 = st.text_input("Repeat the PIN", type="password", max_chars=8)
+                    if st.form_submit_button("Create my account", type="primary", width="stretch"):
+                        if pin != pin2: st.error("The two PINs do not match.")
+                        else:
+                            u, err = STORE.register(nm, pin)
+                            if err: st.error(err)
+                            else: login_user(u); st.rerun()
+        st.caption("Forgot your PIN? Ask your teacher to reset it. Your results are private to your account."
                    + ("" if STORE.persistent else " (This server keeps results in a local file, which can be erased on a restart.)"))
+
+    if ADMIN_PW:
+        with mid, st.expander("🛠 Admin sign-in"):
+            with st.form("adminlogin"):
+                pw = st.text_input("Admin password", type="password")
+                if st.form_submit_button("Open the admin dashboard", width="stretch"):
+                    wait = STORE.admin_locked()
+                    if wait: st.error(f"Too many wrong attempts. Try again in {wait // 60 + 1} minute(s).")
+                    elif hmac.compare_digest(pw.encode(), ADMIN_PW.encode()): STORE.admin_ok(); admin_login(); st.rerun()
+                    else: STORE.admin_fail(); st.error("Wrong password.")
+
+def admin_login():
+    s.sid = uuid.uuid4().hex; st.query_params["sid"] = s.sid       # a fresh session id, as for students
+    STORE.bind_session(s.sid, store.ADMIN_UID)
+
+if ADMIN_PW and STORE.is_admin_session(sid()):                      # admins see the dashboard instead of the student pages
+    admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=_settings_cached.clear))
+    st.stop()
 
 if "user" not in s:                                  # a refresh keeps you signed in for 12 hours
     u = STORE.session_user(sid())
@@ -665,6 +705,7 @@ if "exam" not in s:
     ub1, ub2 = st.columns([6, 1.3], vertical_alignment="center")
     ub1.markdown(f"<div class='userbar'>👤 Signed in as <b>{html.escape(s.user['name'])}</b></div>", unsafe_allow_html=True)
     ub2.button("Sign out", key="logout", on_click=sign_out, width="stretch")
+    if cfg()["announcement"]: st.markdown(f"<div class='announce'>📢 {html.escape(cfg()['announcement'])}</div>", unsafe_allow_html=True)
     d = inprog_load()
     if d:
         left = d["exam"]["duration_minutes"] * 60 - (time.time() - d["start"])
@@ -832,10 +873,12 @@ if top[3].button("✔ Submit test", key="submit_top", width="stretch"):
     s.confirm = True
 
 if n_sw:
-    left = FLAG_AT - n_sw; danger = left <= 1
-    title = "Final warning: the next tab switch submits your exam" if danger else "Tab switch detected"
-    text = (f"Warning {n_sw} of {FLAG_AT}. Stay on this page. At {FLAG_AT} switches your exam is <b>submitted automatically and flagged</b>."
-            if not danger else f"Tab switches: {n_sw} of {FLAG_AT}. Your exam will be submitted automatically and flagged.")
+    flagged_now, auto = bool(s.get("flagged")), cfg()["auto_submit"]
+    danger = flagged_now or FLAG_AT - n_sw <= 1
+    how = "submitted automatically and " if auto else ""
+    if flagged_now: title, text = "Your exam has been flagged", f"Tab switches: {n_sw} of {FLAG_AT}. This attempt will be marked as flagged for review."
+    elif danger: title, text = "Final warning: the next tab switch " + ("submits" if auto else "flags") + " your exam", f"Tab switches: {n_sw} of {FLAG_AT}. Your exam will be {how}flagged."
+    else: title, text = "Tab switch detected", f"Warning {n_sw} of {FLAG_AT}. Stay on this page. At {FLAG_AT} switches your exam is <b>{how}flagged</b>."
     pips = "".join(f"<i class='{'on' if k < n_sw else ''}'></i>" for k in range(FLAG_AT))
     st.markdown(f"<div class='proctor {'danger' if danger else ''}'><div class='pi'>{'🚨' if danger else '⚠'}</div><div><b>{title}</b><span class='t'>{text}</span></div><div class='pips'>{pips}</div></div>", unsafe_allow_html=True)
 done = len(s.answers)
