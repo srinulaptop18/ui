@@ -37,6 +37,17 @@ audit = Table("audit", _md, Column("id", Integer, primary_key=True, autoincremen
 exams = Table("exams", _md, Column("code", String(60), primary_key=True), Column("title", Text), Column("questions", Integer),
               Column("minutes", Integer), Column("created", Float), Column("data", Text))
 
+reports = Table("reports", _md, Column("id", Integer, primary_key=True, autoincrement=True), Column("ts", Float), Column("exam_code", String(60)),
+                Column("qhash", String(20)), Column("question", Text), Column("options", Text), Column("correct_idx", Integer), Column("chosen_idx", Integer),
+                Column("user_id", Integer), Column("name", Text), Column("reason", Text), Column("note", Text),
+                Column("status", String(12), default="open"), Column("admin_note", Text))
+
+
+def qhash(question):
+    """A short fingerprint of a question's text, so the same question is recognised across students and attempts."""
+    return hashlib.md5(re.sub(r"\s+", " ", (question or "").strip().lower()).encode()).hexdigest()[:16]
+
+
 ADMIN_UID, ADMIN_TTL = -1, 2 * 3600              # an admin session is a session whose user id is -1; it lasts 2 hours of inactivity
 ADMIN_MAX_FAILS, ADMIN_LOCK = 8, 300
 DEFAULT_SETTINGS = {"flag_limit": 3, "auto_submit": True, "registrations_open": True, "announcement": "", "hidden_exams": []}
@@ -312,3 +323,36 @@ class Store:
 
     def exam_delete(self, code):
         with self.engine.begin() as c: c.execute(text("DELETE FROM exams WHERE code = :c"), {"c": code})
+
+    # ---------- "report a wrong question" ----------
+    def report_add(self, user_id, name, exam_code, d, reason, note):
+        """d = one question of a finished attempt. Returns False if this student already reported this question."""
+        h = qhash(d["question"])
+        with self.engine.begin() as c:
+            if c.execute(text("SELECT 1 FROM reports WHERE user_id = :u AND exam_code = :e AND qhash = :h"), {"u": user_id, "e": exam_code, "h": h}).first():
+                return False
+            c.execute(reports.insert().values(ts=time.time(), exam_code=exam_code, qhash=h, question=d["question"], options=json.dumps(d["options"]),
+                                              correct_idx=d["answer"], chosen_idx=d.get("user"), user_id=user_id, name=name, reason=reason,
+                                              note=(note or "")[:300], status="open", admin_note=""))
+        return True
+
+    def my_reported(self, user_id, exam_code):
+        with self.engine.connect() as c:
+            return {r[0] for r in c.execute(text("SELECT qhash FROM reports WHERE user_id = :u AND exam_code = :e"), {"u": user_id, "e": exam_code}).all()}
+
+    def reports_df(self):
+        with self.engine.connect() as c:
+            df = pd.read_sql_query(text("SELECT * FROM reports ORDER BY id DESC"), c)
+        df["when"] = df.ts.map(lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M"))
+        return df
+
+    def report_open_count(self):
+        with self.engine.connect() as c: return c.execute(text("SELECT COUNT(DISTINCT exam_code || qhash) FROM reports WHERE status = 'open'")).scalar() or 0
+
+    def report_set_group(self, exam_code, h, status, note=""):
+        """Marks every report of one question (in one exam) as open / fixed / dismissed."""
+        with self.engine.begin() as c:
+            return c.execute(text("UPDATE reports SET status = :s, admin_note = :n WHERE exam_code = :e AND qhash = :h"), {"s": status, "n": note, "e": exam_code, "h": h}).rowcount
+
+    def report_delete_group(self, exam_code, h):
+        with self.engine.begin() as c: c.execute(text("DELETE FROM reports WHERE exam_code = :e AND qhash = :h"), {"e": exam_code, "h": h})
