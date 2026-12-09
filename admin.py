@@ -11,6 +11,8 @@ from datetime import datetime, timedelta
 import pandas as pd
 import streamlit as st
 
+import store
+
 s = st.session_state
 
 
@@ -46,7 +48,8 @@ def _overview(db):
     real = att[att.code != "PRACTICE"]
     week = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
     st.markdown(_tiles([(len(stu), "Students"), (len(real), "Tests taken"), (f"{real.pct.mean():.0f}%" if len(real) else "—", "Average score"),
-                        (int(real.flagged.fillna(0).sum()), "Flagged attempts"), (int((stu.last_ts.fillna("") >= week).sum()), "Active this week")]), unsafe_allow_html=True)
+                        (int(real.flagged.fillna(0).sum()), "Flagged attempts"), (int((stu.last_ts.fillna("") >= week).sum()), "Active this week"),
+                        (db.report_open_count(), "Reports to review")]), unsafe_allow_html=True)
     if real.empty:
         st.info("No tests have been taken yet. Numbers and charts appear here as students finish tests."); return
     c1, c2 = st.columns(2, gap="large")
@@ -172,6 +175,13 @@ def _attempts(db):
 
 
 # ---------------------------------------------------------------- exams
+def _move(db, ctx, code):
+    raw = ctx["file_raw"](code)
+    if raw is None: return
+    ex = ctx["normalize"](raw, code)
+    db.exam_put(code, raw, ex["title"], len(ex["questions"]), ex["duration_minutes"]); db.log("move exam to database", code)
+
+
 def _exams(db, ctx):
     cat, cfg = ctx["exam_catalog"](), db.get_settings()
     hidden = {h.lower() for h in cfg["hidden_exams"]}
@@ -180,11 +190,20 @@ def _exams(db, ctx):
     rows = []
     for e in cat:
         a = g.loc[e["code"]] if e["code"] in g.index else None
-        rows.append({"Exam": e["code"], "Source": e["source"], "Questions": e["questions"], "Minutes": e["minutes"],
+        rows.append({"Exam": e["code"], "Source": e["source"] + (" + file copy" if e.get("also_file") else ""), "Questions": e["questions"], "Minutes": e["minutes"],
                      "Visible": "Hidden" if e["code"].lower() in hidden else "✔ Visible", "Attempts": int(a.Attempts) if a is not None else 0,
                      "Avg %": round(a.AvgPct, 1) if a is not None else None, "Flagged": int(a.Flagged) if a is not None else 0})
     if rows: st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     else: st.info("No exams yet. Upload one below.")
+    files = [e for e in cat if e["source"] == "file" and e["questions"]]
+    if files:
+        with st.container(border=True, key="adm_move_all"):
+            st.markdown("#### 🔒 Keep the answers out of GitHub")
+            st.caption(f"{len(files)} exam(s) are still files in your GitHub repo, where anyone can read the answers if the repo is public. "
+                       "Move them into the database, then delete the files from GitHub.")
+            if st.button(f"Move all {len(files)} file exam(s) to the database", key="adm_move_all_btn", type="primary"):
+                for e in files: _move(db, ctx, e["code"])
+                _flash(f"Moved {len(files)} exam(s) to the database. Now delete the .json files from GitHub.")
     if cat:
         st.markdown("### Manage an exam")
         code = st.selectbox("Exam", [e["code"] for e in cat], label_visibility="collapsed", key="adm_exam_sel")
@@ -194,6 +213,15 @@ def _exams(db, ctx):
             if vis == is_hidden:
                 new = [h for h in cfg["hidden_exams"] if h.lower() != code.lower()] + ([] if vis else [code])
                 db.set_setting("hidden_exams", new); db.log("exam visibility", f"{code}: {'visible' if vis else 'hidden'}"); ctx["settings_changed"](); _flash(f"{code} is now {'visible' if vis else 'hidden'}.")
+            raw_any = ctx["exam_raw"](code)
+            if raw_any is not None:
+                st.download_button("⬇ Download this exam (JSON backup)", json.dumps(raw_any, ensure_ascii=False, indent=1).encode("utf-8"), f"{code}.json", "application/json", key=f"adm_dlx_{code}")
+            if e["source"] == "file":
+                if st.button("🔒 Move to the database", key=f"adm_move_{code}"):
+                    _move(db, ctx, code); _flash(f"{code} is now stored in the database. Delete its .json file from GitHub.")
+            elif e.get("also_file"):
+                st.warning("A copy of this exam is still a file in your GitHub repo. Delete that file so the answers are not public. "
+                           "(A file deleted from a public repo stays visible in its history. For real protection make the repo private.)")
             if e["source"] == "database":
                 ok = st.checkbox("Delete this exam from the database", key=f"adm_okx_{code}")
                 if st.button("Delete exam", key=f"adm_delx_{code}", disabled=not ok):
@@ -218,6 +246,71 @@ def _exams(db, ctx):
                 st.success(f"`{code}`: {len(ex['questions'])} questions, {ex['duration_minutes']} minutes.")
                 if st.button("➕ Add to the database", type="primary", key="adm_exam_add"):
                     db.exam_put(code, raw, ex["title"], len(ex["questions"]), ex["duration_minutes"]); db.log("add exam", code); _flash(f"{code} added.")
+
+
+# ---------------------------------------------------------------- reports
+def _reports(db, ctx):
+    df = db.reports_df()
+    if df.empty:
+        st.info("No reports yet. Students can report a question from the review on their result page."); return
+    g = df.groupby(["exam_code", "qhash"]).agg(Reports=("id", "count"), Question=("question", "first"), Status=("status", lambda x: "open" if (x == "open").any() else x.iloc[0]),
+                                               Reasons=("reason", lambda x: " / ".join(sorted(set(x)))), Latest=("when", "max")).reset_index()
+    st.markdown(_tiles([(int((g.Status == "open").sum()), "To review"), (int((g.Status == "fixed").sum()), "Fixed"), (int((g.Status == "dismissed").sum()), "Dismissed"), (len(df), "Reports in total")]), unsafe_allow_html=True)
+    f1, f2 = st.columns([1, 2], vertical_alignment="bottom")
+    status = f1.selectbox("Show", ["Open", "Fixed", "Dismissed", "All"], key="adm_rep_status")
+    codes = f2.multiselect("Exam", sorted(g.exam_code.unique()), placeholder="All exams", key="adm_rep_codes")
+    v = g if status == "All" else g[g.Status == status.lower()]
+    if codes: v = v[v.exam_code.isin(codes)]
+    v = v.sort_values(["Reports", "Latest"], ascending=False)
+    if v.empty:
+        st.success("Nothing here."); return
+    st.dataframe(v.assign(Question=v.Question.str.slice(0, 90)).drop(columns="qhash").rename(columns={"exam_code": "Exam"}), hide_index=True, width="stretch")
+    st.markdown("### Review a question")
+    labels = {f"{r.exam_code}|{r.qhash}": f"{r.exam_code} · {r.Question[:60]} · {r.Reports} report(s) · {r.Status}" for r in v.itertuples()}
+    pick = st.selectbox("Question", list(labels), format_func=labels.get, label_visibility="collapsed", key="adm_rep_sel")
+    code, h = pick.split("|"); rows = df[(df.exam_code == code) & (df.qhash == h)]; first = rows.iloc[0]
+    opts = json.loads(first.options)
+    with st.container(border=True, key="adm_rep_box"):
+        st.markdown(f"**{html.escape(first.question)}**")
+        votes = rows.chosen_idx.dropna().astype(int).value_counts().to_dict()
+        for k, o in enumerate(opts):
+            st.markdown(f"{'✅' if k == int(first.correct_idx) else '▫️'} **{'ABCD'[k]}.** {html.escape(str(o))}" + (" ← the key says this is correct" if k == int(first.correct_idx) else "")
+                        + (f" · chosen by {votes[k]} reporting student(s)" if k in votes else ""))
+        st.markdown("**What students said**")
+        st.dataframe(rows[["when", "name", "reason", "note", "status", "admin_note"]].rename(columns={"when": "When", "name": "Student", "reason": "Reason", "note": "Note", "status": "Status", "admin_note": "Admin note"}), hide_index=True, width="stretch")
+        src = next((e for e in ctx["exam_catalog"]() if e["code"].lower() == code.lower()), None)
+        if src and src["source"] == "database":
+            with st.expander("✏️ Edit this question in the exam"):
+                ex = ctx["normalize"](db.exam_get(code), code)
+                qi = next((i for i, q in enumerate(ex["questions"]) if store.qhash(q["question"]) == h), None)
+                if qi is None: st.warning("This question is no longer in the exam. It may already have been edited.")
+                else:
+                    q = ex["questions"][qi]
+                    with st.form(f"adm_edit_{h}"):
+                        qt = st.text_area("Question", q["question"])
+                        new_opts = [st.text_input(f"Option {L}", q["options"][k]) for k, L in enumerate("ABCD")]
+                        ans = st.selectbox("Correct answer", list("ABCD"), index=int(q["answer"]))
+                        expl = st.text_area("Explanation", q["explanation"])
+                        if st.form_submit_button("Save the corrected question", type="primary"):
+                            clean = [o.strip() for o in new_opts]
+                            if not qt.strip() or "" in clean or len(set(clean)) < 4: st.error("The question needs text and four different, non-empty options.")
+                            else:
+                                q.update(question=qt.strip(), options=clean, answer="ABCD".index(ans), explanation=expl.strip() or "No explanation provided.")
+                                out = dict(title=ex["title"], duration_minutes=ex["duration_minutes"], marks_per_question=ex["marks_per_question"], negative_marking=ex["negative_marking"],
+                                           questions=[dict(question=x["question"], options=x["options"], answer="ABCD"[x["answer"]], section=x["section"], topic=x["topic"],
+                                                           difficulty=x["difficulty"], explanation=x["explanation"]) for x in ex["questions"]])
+                                db.exam_put(code, out, ex["title"], len(out["questions"]), ex["duration_minutes"]); db.log("edit question", f"{code} #{qi + 1}")
+                                db.report_set_group(code, h, "fixed", "question corrected"); _flash(f"Question {qi + 1} of {code} corrected. New attempts use it. Past scores are not re-graded.")
+        else:
+            st.caption("To edit this question here, first move its exam to the database (Exams tab). Until then, fix it in the .json file.")
+        note = st.text_input("Note", placeholder="e.g. key corrected in the file", key=f"adm_repnote_{h}")
+        a, b, c = st.columns(3)
+        if a.button("Mark as fixed", key=f"adm_repfix_{h}", width="stretch"):
+            db.report_set_group(code, h, "fixed", note); db.log("report fixed", f"{code}: {first.question[:60]}"); _flash("Marked as fixed.")
+        if b.button("Dismiss", key=f"adm_repdis_{h}", width="stretch"):
+            db.report_set_group(code, h, "dismissed", note); db.log("report dismissed", f"{code}: {first.question[:60]}"); _flash("Dismissed.")
+        if c.button("Delete reports", key=f"adm_repdel_{h}", width="stretch"):
+            db.report_delete_group(code, h); db.log("report deleted", f"{code}: {first.question[:60]}"); _flash("Reports deleted.")
 
 
 # ---------------------------------------------------------------- settings
@@ -258,13 +351,14 @@ def render(db, ctx):
     top[0].markdown("<div class='userbar'>Signed in as <b>Administrator</b> · the session ends after 2 hours without activity</div>", unsafe_allow_html=True)
     top[1].button("Sign out", key="adm_out", on_click=ctx["sign_out"], width="stretch")
     if s.get("adm_msg"): st.success(s.pop("adm_msg"))
-    t = st.tabs(["📊  Overview", "👥  Students", "🧾  Attempts", "📚  Exams", "⚙️  Settings", "🕘  Activity log"])
+    t = st.tabs(["📊  Overview", "👥  Students", "🧾  Attempts", "📚  Exams", "🚩  Reports", "⚙️  Settings", "🕘  Activity log"])
     with t[0]: _overview(db)
     with t[1]: _students(db)
     with t[2]: _attempts(db)
     with t[3]: _exams(db, ctx)
-    with t[4]: _settings(db, ctx)
-    with t[5]:
+    with t[4]: _reports(db, ctx)
+    with t[5]: _settings(db, ctx)
+    with t[6]:
         log = db.audit_df(300)
         if log.empty: st.info("Nothing has been changed yet. Every admin action is recorded here.")
         else: st.dataframe(log, hide_index=True, width="stretch")
