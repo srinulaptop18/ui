@@ -121,8 +121,20 @@ def exam_catalog():
                                         title="" if isinstance(raw, list) else raw.get("title", ""), source="file")
         except (ValueError, OSError, AttributeError):
             if not from_root: rows[f.stem.lower()] = dict(code=f.stem, questions=0, minutes=0, title="⚠ unreadable file", source="file")
-    for e in STORE.exam_list(): rows[e["code"].lower()] = dict(e, source="database")
+    for e in STORE.exam_list():
+        key = e["code"].lower(); rows[key] = dict(e, source="database", also_file=bool(rows.get(key, {}).get("source") == "file"))
     return sorted(rows.values(), key=lambda r: r["code"], reverse=True)
+
+def file_exam_raw(code):
+    """The exam exactly as it is in the .json file (None if there is no such file)."""
+    f = find_exam(code)
+    try: return json.loads(f.read_text(encoding="utf-8-sig")) if f else None
+    except (ValueError, OSError): return None
+
+def exam_raw(code):
+    """The exam as students get it: the database copy if there is one, otherwise the file."""
+    raw = STORE.exam_get(code)
+    return raw if raw is not None else file_exam_raw(code)
 
 def load_exam(code):
     if not CODE_RE.match(code):
@@ -687,7 +699,8 @@ def admin_login():
     STORE.bind_session(s.sid, store.ADMIN_UID)
 
 if ADMIN_PW and STORE.is_admin_session(sid()):                      # admins see the dashboard instead of the student pages
-    admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=_settings_cached.clear))
+    admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=_settings_cached.clear,
+                           exam_raw=exam_raw, file_raw=file_exam_raw))
     st.stop()
 
 if "user" not in s:                                  # a refresh keeps you signed in for 12 hours
@@ -762,6 +775,8 @@ NEG = exam.get("negative_marking", 0.0)
 MPQ = exam.get("marks_per_question", 1)
 fmt = lambda t: f"{int(max(t,0))//60:02d}:{int(max(t,0))%60:02d}"
 
+REPORT_REASONS = ["The answer key looks wrong", "The question is unclear or has a typo", "More than one answer could be correct", "Other"]
+
 # ---------------- results screen ----------------
 if s.submitted:
     df, det, target = analyse(exam, s.answers, s.qtime)
@@ -829,6 +844,8 @@ if s.submitted:
         d2.info("For PDF: pip install fpdf2")
 
     st.subheader("Question-wise analysis")
+    reported = STORE.my_reported(s.user["id"], exam["code"])
+    if s.get("report_msg"): st.success(s.pop("report_msg"))
     redo = [d for d in det if d["Status"] != "Correct"]
     if redo and st.button(f"🎯 Retry my {len(redo)} wrong / skipped questions", type="primary"):
         qs = [{k: d[k] for k in ("question", "options", "answer", "section", "topic", "difficulty", "explanation")} for d in redo]
@@ -841,11 +858,22 @@ if s.submitted:
     st.caption(f"{len(shown)} question(s) shown")
     for i, d in shown:
         icon = {"Correct": "✅", "Wrong": "❌", "Skipped": "⏭️"}[d["Status"]]
-        with st.expander(f"{icon} Q{i+1} · {d['topic']} · {d['difficulty']} · {d['time']}s · {d['Category']}"):
+        with st.expander(f"{icon} Q{i+1} · {d['topic']} · {d['difficulty']} · {d['time']}s · {d['Category']}", expanded=s.get("report_open") == i):
             st.write(d["question"])
             st.write(f"**Your answer:** {d['options'][d['user']] if d['user'] is not None else 'Not attempted'}")
             st.write(f"**Correct answer:** {d['options'][d['answer']]}")
             st.info(d["explanation"])
+            if store.qhash(d["question"]) in reported: st.caption("✓ You reported this question. Thank you.")
+            elif s.get("report_open") == i:
+                reason = st.selectbox("What is wrong?", REPORT_REASONS, key=f"rr_{i}")
+                note = st.text_area("Anything else? (optional)", max_chars=300, key=f"rn_{i}")
+                r1, r2 = st.columns(2)
+                if r1.button("Send report", type="primary", key=f"rs_{i}", width="stretch"):
+                    sent = STORE.report_add(s.user["id"], s.name, exam["code"], d, reason, note)
+                    s.report_msg = "Thank you! Your report was sent to the teacher." if sent else "You have already reported this question."
+                    s.report_open = None; st.rerun()
+                if r2.button("Cancel", key=f"rc_{i}", width="stretch"): s.report_open = None; st.rerun()
+            elif st.button("🚩 Report a problem with this question", key=f"rep_{i}"): s.report_open = i; st.rerun()
     st.button("🏠 Back to Home", key="home_bottom", on_click=go_home)
     st.stop()
 
