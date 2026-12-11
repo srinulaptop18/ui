@@ -50,7 +50,29 @@ def qhash(question):
 
 ADMIN_UID, ADMIN_TTL = -1, 2 * 3600              # an admin session is a session whose user id is -1; it lasts 2 hours of inactivity
 ADMIN_MAX_FAILS, ADMIN_LOCK = 8, 300
-DEFAULT_SETTINGS = {"flag_limit": 3, "auto_submit": True, "registrations_open": True, "announcement": "", "hidden_exams": []}
+DEFAULT_SETTINGS = {"flag_limit": 3, "auto_submit": True, "registrations_open": True, "announcement": "", "hidden_exams": [], "timezone": "Asia/Kolkata"}
+SHOW_ANSWERS = {"always": "Always (right after the test)", "after_close": "Only after the exam closes", "never": "Never"}
+
+exam_rules = Table("exam_rules", _md, Column("code", String(60), primary_key=True), Column("opens", Float), Column("closes", Float),
+                   Column("max_attempts", Integer), Column("show_answers", String(12)))
+
+
+def rule_state(rule, used, now):
+    """Can a student start this exam now? Returns 'open', 'not_yet', 'closed' or 'no_attempts'.
+    `used` is how many times this student already took it. The closing time is the last moment to START; a running exam finishes normally."""
+    r = rule or {}
+    if r.get("opens") and now < r["opens"]: return "not_yet"
+    if r.get("closes") and now > r["closes"]: return "closed"
+    if r.get("max_attempts") and used >= r["max_attempts"]: return "no_attempts"
+    return "open"
+
+
+def answers_visible(rule, now):
+    """May students see the correct answers and explanations of this exam yet?"""
+    r = rule or {}; mode = r.get("show_answers") or "always"
+    if mode == "never": return False
+    if mode == "after_close": return bool(r.get("closes")) and now >= r["closes"]
+    return True
 
 
 def normalise_url(url):
@@ -356,3 +378,33 @@ class Store:
 
     def report_delete_group(self, exam_code, h):
         with self.engine.begin() as c: c.execute(text("DELETE FROM reports WHERE exam_code = :e AND qhash = :h"), {"e": exam_code, "h": h})
+
+    # ---------- per-exam rules: opening/closing time, attempts allowed, when answers are shown ----------
+    def rules_all(self):
+        with self.engine.connect() as c: rows = c.execute(text("SELECT code, opens, closes, max_attempts, show_answers FROM exam_rules")).all()
+        return {r[0].lower(): dict(code=r[0], opens=r[1], closes=r[2], max_attempts=r[3], show_answers=r[4] or "always") for r in rows}
+
+    def rule_set(self, code, opens, closes, max_attempts, show_answers):
+        with self.engine.begin() as c:
+            c.execute(text("""INSERT INTO exam_rules(code, opens, closes, max_attempts, show_answers) VALUES(:c, :o, :x, :m, :s)
+                              ON CONFLICT(code) DO UPDATE SET opens = excluded.opens, closes = excluded.closes, max_attempts = excluded.max_attempts, show_answers = excluded.show_answers"""),
+                      {"c": code.lower(), "o": opens, "x": closes, "m": max_attempts or None, "s": show_answers})
+
+    def rule_clear(self, code):
+        with self.engine.begin() as c: c.execute(text("DELETE FROM exam_rules WHERE code = :c"), {"c": code.lower()})
+
+    # ---------- adding many students at once (admin) ----------
+    def bulk_register(self, lines):
+        """lines: list of 'Name' or 'Name, PIN'. Returns rows of (name, pin, status). A missing PIN is generated."""
+        out, seen = [], set()
+        for raw in lines[:300]:
+            raw = raw.strip()
+            if not raw: continue
+            name, _, pin = (p.strip() for p in raw.partition(","))
+            if not pin: pin = f"{secrets.randbelow(10 ** 6):06d}"
+            key = re.sub(r"\s+", " ", name).lower()
+            if key in seen: out.append((name, "", "duplicate in this list")); continue
+            seen.add(key)
+            u, err = self.register(name, pin)
+            out.append((name, pin if u else "", "created" if u else err))
+        return out
