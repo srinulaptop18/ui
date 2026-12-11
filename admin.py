@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import streamlit as st
+from zoneinfo import ZoneInfo
 
 import store
 
@@ -74,7 +75,32 @@ def _overview(db):
 
 
 # ---------------------------------------------------------------- students
+def _bulk_add(db):
+    if s.get("adm_creds") is not None:
+        with st.container(border=True, key="adm_creds_box"):
+            st.markdown("#### 🔑 New accounts: write these PINs down now")
+            st.warning("PINs are stored scrambled and cannot be shown again. Give each student their own PIN privately. They can sign in straight away.")
+            cr = s.adm_creds
+            st.dataframe(cr, hide_index=True, width="stretch")
+            a, b = st.columns(2)
+            a.download_button("⬇ Download as CSV", _csv(cr[cr.Result == "created"][["Student", "PIN"]]), "new_students.csv", "text/csv", width="stretch")
+            if b.button("Hide this list", key="adm_creds_hide", width="stretch"): s.adm_creds = None; st.rerun()
+    with st.expander("➕ Add many students at once"):
+        txt = st.text_area("One student per line. Put a PIN after a comma, or leave it out and a 6-digit PIN is made for you.",
+                           placeholder="Asha Rao\nBala, 4321\nChitra Devi", height=150, key="adm_bulk_txt")
+        up = st.file_uploader("...or upload a .csv or .txt file with one student per line", type=["csv", "txt"], key="adm_bulk_file")
+        if st.button("Create the accounts", type="primary", key="adm_bulk_go"):
+            lines = txt.splitlines() + (up.getvalue().decode("utf-8-sig", errors="replace").splitlines() if up else [])
+            lines = [x for x in lines if x.strip() and x.strip().lower().replace(" ", "") not in ("name", "name,pin", "student,pin")]
+            if not lines: st.error("Add at least one name.")
+            else:
+                res = db.bulk_register(lines); made = sum(1 for r in res if r[2] == "created")
+                db.log("add students in bulk", f"{made} created of {len(res)}")
+                s.adm_creds = pd.DataFrame(res, columns=["Student", "PIN", "Result"]); st.rerun()
+
+
 def _students(db):
+    _bulk_add(db)
     stu = db.students_summary()
     if stu.empty:
         st.info("No students have signed up yet."); return
@@ -175,6 +201,42 @@ def _attempts(db):
 
 
 # ---------------------------------------------------------------- exams
+def _ts(ts, tzi):
+    return datetime.fromtimestamp(ts, tzi).strftime("%d %b %H:%M") if ts else "—"
+
+
+def _rules_form(db, ctx, code):
+    """Opening and closing time, attempts allowed, and when students may see the correct answers."""
+    tzi = ctx["tz"](); now = datetime.now(tzi); cur = db.rules_all().get(code.lower(), {})
+    def split(ts, default):
+        dt = datetime.fromtimestamp(ts, tzi) if ts else default
+        return dt.date(), dt.time().replace(second=0, microsecond=0)
+    with st.container(border=True, key=f"adm_rules_box_{code}"):
+        st.markdown("#### 🗓 Schedule, attempts and answers")
+        st.caption(f"Times are in {tzi.key if hasattr(tzi, 'key') else 'UTC'} (change it in Settings). It is now {now.strftime('%d %b %Y, %I:%M %p')}. "
+                   "The closing time is the last moment a student can START; someone already taking the exam finishes normally.")
+        with st.form(f"adm_rules_{code}"):
+            a, b = st.columns(2, gap="large")
+            use_o = a.checkbox("Set an opening time", value=bool(cur.get("opens")), key=f"adm_ro_use_{code}")
+            od0, ot0 = split(cur.get("opens"), now); od = a.date_input("Opens on", value=od0, key=f"adm_ro_d_{code}"); ot = a.time_input("Opens at", value=ot0, key=f"adm_ro_t_{code}")
+            use_c = b.checkbox("Set a closing time", value=bool(cur.get("closes")), key=f"adm_rc_use_{code}")
+            cd0, ct0 = split(cur.get("closes"), now + timedelta(days=7)); cd = b.date_input("Closes on", value=cd0, key=f"adm_rc_d_{code}"); ct = b.time_input("Closes at", value=ct0, key=f"adm_rc_t_{code}")
+            c, d = st.columns(2, gap="large")
+            maxa = c.number_input("Attempts allowed per student (0 = unlimited)", 0, 20, int(cur.get("max_attempts") or 0), key=f"adm_ra_{code}")
+            modes = list(store.SHOW_ANSWERS)
+            show = d.selectbox("Students see correct answers and explanations", modes, format_func=store.SHOW_ANSWERS.get, index=modes.index(cur.get("show_answers") or "always"), key=f"adm_rs_{code}")
+            if st.form_submit_button("Save the rules", type="primary"):
+                opens = datetime.combine(od, ot, tzi).timestamp() if use_o else None
+                closes = datetime.combine(cd, ct, tzi).timestamp() if use_c else None
+                if opens and closes and closes <= opens: st.error("The closing time must be after the opening time.")
+                elif show == "after_close" and not closes: st.error('"Only after the exam closes" needs a closing time.')
+                else:
+                    db.rule_set(code, opens, closes, int(maxa), show); db.log("exam rules", f"{code}: opens {_ts(opens, tzi)}, closes {_ts(closes, tzi)}, tries {int(maxa) or 'any'}, answers {show}")
+                    ctx["settings_changed"](); _flash(f"Rules saved for {code}.")
+        if cur and st.button("Remove all rules from this exam", key=f"adm_rclear_{code}"):
+            db.rule_clear(code); db.log("exam rules removed", code); ctx["settings_changed"](); _flash(f"{code} has no rules now.")
+
+
 def _move(db, ctx, code):
     raw = ctx["file_raw"](code)
     if raw is None: return
@@ -187,12 +249,14 @@ def _exams(db, ctx):
     hidden = {h.lower() for h in cfg["hidden_exams"]}
     att = db.all_attempts(); real = att[att.code != "PRACTICE"]
     g = real.groupby("code").agg(Attempts=("id", "count"), AvgPct=("pct", "mean"), AvgMin=("total_time", lambda x: x.mean() / 60), Flagged=("flagged", lambda x: int(x.fillna(0).sum())))
-    rows = []
+    rows = []; rl = db.rules_all(); tzi = ctx["tz"]()
     for e in cat:
-        a = g.loc[e["code"]] if e["code"] in g.index else None
+        a = g.loc[e["code"]] if e["code"] in g.index else None; ru = rl.get(e["code"].lower(), {})
         rows.append({"Exam": e["code"], "Source": e["source"] + (" + file copy" if e.get("also_file") else ""), "Questions": e["questions"], "Minutes": e["minutes"],
                      "Visible": "Hidden" if e["code"].lower() in hidden else "✔ Visible", "Attempts": int(a.Attempts) if a is not None else 0,
-                     "Avg %": round(a.AvgPct, 1) if a is not None else None, "Flagged": int(a.Flagged) if a is not None else 0})
+                     "Avg %": round(a.AvgPct, 1) if a is not None else None, "Flagged": int(a.Flagged) if a is not None else 0,
+                     "Opens": _ts(ru.get("opens"), tzi), "Closes": _ts(ru.get("closes"), tzi), "Tries": ru.get("max_attempts") or "any",
+                     "Answers": {"always": "always", "after_close": "after close", "never": "never"}[ru.get("show_answers") or "always"]})
     if rows: st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     else: st.info("No exams yet. Upload one below.")
     files = [e for e in cat if e["source"] == "file" and e["questions"]]
@@ -228,6 +292,7 @@ def _exams(db, ctx):
                     db.exam_delete(code); db.log("delete exam", code); _flash(f"{code} deleted.")
             else:
                 st.caption("This exam comes from a file in your GitHub repo. Hide it here, or delete the file in GitHub to remove it for good.")
+        _rules_form(db, ctx, code)
         with st.expander("🧠 Question analysis: which questions were hardest"):
             qs = db.question_stats(code)
             if qs.empty: st.caption("No attempts of this exam yet.")
@@ -324,12 +389,17 @@ def _settings(db, ctx):
         st.markdown("#### 👥 Students")
         reg = st.toggle("Allow new students to create accounts", value=bool(cur["registrations_open"]), help="Turn this off once everyone has signed up.")
         ann = st.text_area("Announcement on every student's home page (leave empty for none)", value=cur["announcement"], max_chars=300)
+        tzname = st.text_input("Time zone for exam opening and closing times", value=cur["timezone"], help="A name like Asia/Kolkata (India), Asia/Dubai or UTC.")
         if st.form_submit_button("Save settings", type="primary"):
-            new = {"flag_limit": int(limit), "auto_submit": bool(auto), "registrations_open": bool(reg), "announcement": ann.strip()}
-            changed = [k for k, v in new.items() if cur[k] != v]
-            for k in changed: db.set_setting(k, new[k])
-            if changed: db.log("settings", ", ".join(f"{k}={new[k]!r}"[:80] for k in changed)); ctx["settings_changed"]()
-            _flash("Settings saved." if changed else "Nothing changed.")
+            try: ZoneInfo(tzname.strip()); tz_ok = True
+            except Exception: tz_ok = False
+            if not tz_ok: st.error("Unknown time zone. Use a name like Asia/Kolkata or UTC.")
+            else:
+                new = {"flag_limit": int(limit), "auto_submit": bool(auto), "registrations_open": bool(reg), "announcement": ann.strip(), "timezone": tzname.strip()}
+                changed = [k for k, v in new.items() if cur[k] != v]
+                for k in changed: db.set_setting(k, new[k])
+                if changed: db.log("settings", ", ".join(f"{k}={new[k]!r}"[:80] for k in changed)); ctx["settings_changed"]()
+                _flash("Settings saved." if changed else "Nothing changed.")
     st.markdown("#### 📦 Export")
     stu = db.students_summary()[["name", "joined", "attempts", "avg_pct", "best_pct", "flagged", "last_ts"]]
     att = db.all_attempts()
