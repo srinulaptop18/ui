@@ -45,15 +45,33 @@ session ends after 2 hours without activity. Press **Sign out** when you are don
 * **Overview**: students, tests taken, average score, flagged attempts, tests per day, score spread, most-attempted exams.
 * **Students**: search, open any student, see their attempts and weakest topics. **Reset a forgotten PIN**, unlock a locked account,
   delete their attempts, or delete the account. Download the list as CSV.
+  **➕ Add many students at once**: type or upload one name per line (add `, PIN` after a name to choose its PIN, otherwise a 6-digit PIN is generated).
+  You get a list of the new PINs to download and hand out. PINs are shown only once, because they are stored scrambled.
 * **Attempts**: every attempt of every student with filters (exam, student, flagged only). Open one for the question-wise result and the
   times of each tab switch. **Dismiss a flag** with a note (for example "phone call"), or delete the attempt.
 * **Exams**: upload an exam .json and it appears for students at once (it is stored in the database, so no GitHub needed). **Hide or show**
-  any exam without deleting it (a hidden exam cannot even be opened by typing its code). See which questions were hardest across all students.
+  any exam without deleting it (a hidden exam cannot even be opened by typing its code).
+  **🗓 Schedule, attempts and answers** for each exam: an opening time and a closing time (the closing time is the last moment to START, and someone already
+  taking the exam finishes normally), how many attempts each student may take (0 = unlimited; delete an attempt in the Attempts tab to give one more try),
+  and when students may see the correct answers and explanations: always, only after the exam closes, or never. While answers are held back, the review,
+  the CSV and PDF downloads, the Report button and practice questions from that exam all stay locked, so nothing leaks. See which questions were hardest across all students.
   Exams that come from files in GitHub can be hidden here; delete the file in GitHub to remove one for good.
+* **Reports**: when a student spots a wrong answer key or a typo, they tap **🚩 Report a problem** under that question on their result page.
+  Reports of the same question are grouped. Open one to see the question, the key, and what each student said. If the exam is in the database you can
+  **edit the question right there** (text, options, correct answer, explanation). Reports are then marked fixed. New attempts use the corrected
+  question; past scores are not re-graded. You can also mark a report fixed, dismiss it, or delete it.
 * **Settings**: how many tab switches flag an exam, whether the exam then submits automatically, whether new students can create accounts
-  (turn it off once everyone has signed up), and an **announcement** shown on every student's home page. Downloads of all data. A danger zone
+  (turn it off once everyone has signed up), the **time zone** used for opening and closing times (default Asia/Kolkata), and an **announcement** shown on every student's home page. Downloads of all data. A danger zone
   to delete all attempts.
 * **Activity log**: every change an admin makes, with the time.
+
+### Keep the answers out of GitHub
+Exam `.json` files in a public GitHub repo can be read by anyone, answers included. To fix that:
+1. In the dashboard open **Exams** and press **Move all file exams to the database** (or move one at a time). Each exam can also be downloaded as a JSON backup.
+2. Delete those `.json` files from GitHub. From now on add new exams with the dashboard's **Add an exam** upload, not through GitHub.
+3. Know this: a file deleted from a public repo still shows in the repo's history. For real protection make the repo **private** (GitHub: Settings > Danger zone > Change visibility). Streamlit Cloud still deploys private repos.
+
+Exams stored in the database survive restarts only if you connected the hosted database (step 1 and 2 above).
 
 Students can still start an exam file they upload from their own computer, but only you can add exams for everyone.
 
