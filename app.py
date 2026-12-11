@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 import inspect
 import streamlit as st
+from zoneinfo import ZoneInfo
 import streamlit.components.v1 as components
 
 import admin
@@ -110,6 +111,49 @@ def cfg():
 
 FLAG_AT = int(cfg()["flag_limit"])
 
+@st.cache_data(ttl=5, show_spinner=False)
+def _rules_cached():
+    return STORE.rules_all()             # per-exam rules: opening/closing time, attempts allowed, when answers are shown
+
+def settings_changed():
+    _settings_cached.clear(); _rules_cached.clear()
+
+def tz():
+    try: return ZoneInfo(cfg()["timezone"])
+    except Exception: return ZoneInfo("UTC")
+
+def when_text(ts):
+    return datetime.fromtimestamp(ts, tz()).strftime("%a %d %b, %I:%M %p")
+
+def exam_access(code):
+    """Can this student start this exam now? -> (state, rule, attempts used). State: open / not_yet / closed / no_attempts."""
+    used = sum(v[0] for k, v in STORE.attempt_stats(s.user["id"]).items() if k.lower() == code.lower())
+    r = _rules_cached().get(code.lower())
+    return store.rule_state(r, used, time.time()), r, used
+
+def access_message(state, r):
+    r = r or {}
+    if state == "not_yet": return f"This exam opens {when_text(r['opens'])}."
+    if state == "closed": return "This exam is closed."
+    if state == "no_attempts": return f"You have used all {r.get('max_attempts')} attempt(s) of this exam."
+    return ""
+
+def access_note(state, r, used):
+    r = r or {}
+    if state == "not_yet": return f"🕒 Opens {when_text(r['opens'])}"
+    if state == "closed": return "🔒 Closed"
+    if state == "no_attempts": return f"🔁 No attempts left ({used} of {r['max_attempts']} used)"
+    bits = ([f"closes {when_text(r['closes'])}"] if r.get("closes") else []) + ([f"{r['max_attempts'] - used} of {r['max_attempts']} attempt(s) left"] if r.get("max_attempts") else [])
+    return "⏳ " + " · ".join(bits) if bits else ""
+
+def answers_open(code):
+    return store.answers_visible(_rules_cached().get(code.lower()), time.time())
+
+def answers_note(code):
+    r = _rules_cached().get(code.lower()) or {}
+    if r.get("show_answers") == "after_close" and r.get("closes"): return f"The correct answers and explanations will be shown after the exam closes ({when_text(r['closes'])})."
+    return "The teacher has chosen not to show the correct answers for this exam."
+
 def exam_catalog():
     """Every exam: stored in the database (added by an admin) or a .json file. A database exam replaces a file with the same code."""
     rows = {}
@@ -141,6 +185,8 @@ def load_exam(code):
         return None, "Code can contain only letters, numbers, - and _ (e.g. TECH-20260313-S1)."
     nope = "No exam found for this code. Pick one from the available exams below."
     if code.lower() in {h.lower() for h in cfg()["hidden_exams"]}: return None, nope
+    state, r, _ = exam_access(code)
+    if state != "open": return None, access_message(state, r)
     raw = STORE.exam_get(code)
     if raw is not None:
         canon = next((e["code"] for e in STORE.exam_list() if e["code"].lower() == code.lower()), code)
@@ -154,13 +200,14 @@ def load_exam(code):
         return None, f"Exam file problem: {e}"
 
 def list_exams():
-    hist = STORE.attempt_stats(s.user["id"]); hidden = {h.lower() for h in cfg()["hidden_exams"]}
+    hist = STORE.attempt_stats(s.user["id"]); hidden = {h.lower() for h in cfg()["hidden_exams"]}; rl, now = _rules_cached(), time.time()
     rows = []
     for e in exam_catalog():
         if e["code"].lower() in hidden: continue
         n, best = hist.get(e["code"], (0, None))
+        r = rl.get(e["code"].lower()); state = store.rule_state(r, n, now)
         rows.append({"Code": e["code"], "Questions": e["questions"], "Minutes": e["minutes"], "Title": e["title"],
-                     "Attempts": n, "Best %": round(best, 1) if best is not None else None})
+                     "Attempts": n, "Best %": round(best, 1) if best is not None else None, "State": state, "Note": access_note(state, r, n)})
     return pd.DataFrame(rows)
 
 def analyse(exam, answers, qtime):
@@ -181,7 +228,7 @@ def clean(t):
         t = str(t).replace(a, b)
     return t.encode("latin-1", "replace").decode("latin-1")
 
-def make_pdf(title, summary, sec, top, det):
+def make_pdf(title, summary, sec, top, det, show_answers=True):
     from fpdf import FPDF
     pdf = FPDF(); pdf.set_auto_page_break(True, 15); pdf.add_page()
     def w(txt, size=10, bold=False, font="Helvetica"):
@@ -193,8 +240,18 @@ def make_pdf(title, summary, sec, top, det):
     for i, d in enumerate(det, 1):
         you = d["options"][d["user"]] if d["user"] is not None else "Not attempted"
         w(f"Q{i} [{d['Status']}] {d['section']} / {d['topic']} / {d['difficulty']} / {d['time']}s", 10, True)
-        w(d["question"]); w(f"Your answer: {you}"); w(f"Correct answer: {d['options'][d['answer']]}"); w(f"Explanation: {d['explanation']}"); pdf.ln(2)
+        w(d["question"]); w(f"Your answer: {you}")
+        if show_answers: w(f"Correct answer: {d['options'][d['answer']]}"); w(f"Explanation: {d['explanation']}")
+        pdf.ln(2)
     return bytes(pdf.output())
+
+def report_frame(det, show_answers=True):
+    """The question-wise table of a result, for the CSV download. Correct answers and explanations are left out when the teacher holds them back."""
+    df = pd.DataFrame([dict(No=i+1, Section=d["section"], Topic=d["topic"], Difficulty=d["difficulty"], Question=d["question"],
+                            YourAnswer=d["options"][d["user"]] if d["user"] is not None else "Not attempted",
+                            CorrectAnswer=d["options"][d["answer"]], Status=d["Status"], Category=d["Category"],
+                            TimeSec=d["time"], Explanation=d["explanation"]) for i, d in enumerate(det)])
+    return df if show_answers else df.drop(columns=["CorrectAnswer", "Explanation"])
 
 def start(exam, name=None):
     n, now = len(exam["questions"]), time.time()
@@ -305,7 +362,8 @@ def topic_bars(t, n=6):
 def _progress(att):
     real = att[att.code != "PRACTICE"].copy()
     latest = {}
-    for dj in att.detail:                       # latest result per question wins
+    for code, dj in zip(att.code, att.detail):   # latest result per question wins
+        if code != "PRACTICE" and not answers_open(code): continue       # the teacher is holding back this exam's answers: no practice from it
         for d in json.loads(dj): latest[d["question"]] = d
     pool = [d for d in latest.values() if d["Status"] != "Correct" or d["Category"] == "Slow & correct"]
     if not real.empty:
@@ -651,7 +709,9 @@ def instructions():
         k = st.columns(2); k[0].metric("Questions", n); k[1].metric("Minutes", mins)
         st.markdown("".join(f"<span class='chip'>{html.escape(a)} · {b}</span>" for a, b in secs.items()), unsafe_allow_html=True)
         agree = st.checkbox("I have read and understood the instructions")
-        if st.button("▶ Start test", type="primary", disabled=not agree, width="stretch"):
+        state, rule, _ = exam_access(ex["code"])
+        if state != "open": st.error(access_message(state, rule))
+        if st.button("▶ Start test", type="primary", disabled=not agree or state != "open", width="stretch"):
             start(ex, s.user["name"]); st.rerun()
         if st.button("← Back", width="stretch"):
             s.pop("pending"); st.rerun()
@@ -699,8 +759,8 @@ def admin_login():
     STORE.bind_session(s.sid, store.ADMIN_UID)
 
 if ADMIN_PW and STORE.is_admin_session(sid()):                      # admins see the dashboard instead of the student pages
-    admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=_settings_cached.clear,
-                           exam_raw=exam_raw, file_raw=file_exam_raw))
+    admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=settings_changed,
+                           exam_raw=exam_raw, file_raw=file_exam_raw, tz=tz))
     st.stop()
 
 if "user" not in s:                                  # a refresh keeps you signed in for 12 hours
@@ -762,9 +822,10 @@ if "exam" not in s:
                     stat = (f"<span class='estat done'>✔ {r['Attempts']} attempt{'s' if r['Attempts'] != 1 else ''} · best {r['Best %']:.0f}%</span>"
                             if r["Attempts"] and pd.notna(r["Best %"]) else "<span class='estat new'>● New</span>")
                     st.markdown(f"<span class='tag'>{html.escape(pre)}</span><div class='ecode'>{html.escape(r['Code'])}</div>"
-                                f"<div class='edate'>{date}</div><div class='emeta'><b>{r['Questions']}</b> questions<i></i><b>{r['Minutes']}</b> min</div>{stat}",
-                                unsafe_allow_html=True)
-                    if st.button("▶ Start", key=f"card_{r['Code']}", type="primary", width="stretch"):
+                                f"<div class='edate'>{date}</div><div class='emeta'><b>{r['Questions']}</b> questions<i></i><b>{r['Minutes']}</b> min</div>{stat}"
+                                + (f"<div class='enote'>{html.escape(r['Note'])}</div>" if r["Note"] else ""), unsafe_allow_html=True)
+                    label = {"open": "▶ Start", "not_yet": "🕒 Not open yet", "closed": "🔒 Closed", "no_attempts": "No attempts left"}[r["State"]]
+                    if st.button(label, key=f"card_{r['Code']}", type="primary", width="stretch", disabled=r["State"] != "open"):
                         open_exam(r["Code"], neg)
     with t2: progress()
     st.stop()
@@ -829,16 +890,14 @@ if s.submitted:
         st.write(f"**{cat}** ({len(nums)}): {', '.join(map(str, nums)) or '—'}")
 
     st.subheader("Download report")
-    rep = pd.DataFrame([dict(No=i+1, Section=d["section"], Topic=d["topic"], Difficulty=d["difficulty"], Question=d["question"],
-                             YourAnswer=d["options"][d["user"]] if d["user"] is not None else "Not attempted",
-                             CorrectAnswer=d["options"][d["answer"]], Status=d["Status"], Category=d["Category"],
-                             TimeSec=d["time"], Explanation=d["explanation"]) for i, d in enumerate(det)])
+    show_ans = answers_open(exam["code"])
+    rep = report_frame(det, show_ans)
     d1, d2 = st.columns(2)
     d1.download_button("⬇ CSV report", rep.to_csv(index=False).encode("utf-8-sig"), f"{exam['code']}_report.csv", "text/csv", width="stretch")
     try:
         summ = (f"Score {score:.2f}/{N*MPQ} | Correct {c} | Wrong {w} | Skipped {sk} | Accuracy {m['accuracy']:.1f}% | "
                 f"Total time {fmt(total_t)} | Avg {total_t/N:.1f}s/question | Negative marking {NEG:.2f}" + f" | Proctoring: {'FLAGGED (' + str(m['switches']) + ' tab switches, auto-submitted)' if m['flagged'] else 'clean'}")
-        d2.download_button("⬇ PDF report", make_pdf(f'{exam["title"]} - {s.name}', summ, sec, g, det), f"{exam['code']}_report.pdf",
+        d2.download_button("⬇ PDF report", make_pdf(f'{exam["title"]} - {s.name}', summ, sec, g, det, show_ans), f"{exam['code']}_report.pdf",
                            "application/pdf", width="stretch")
     except ImportError:
         d2.info("For PDF: pip install fpdf2")
@@ -846,7 +905,8 @@ if s.submitted:
     st.subheader("Question-wise analysis")
     reported = STORE.my_reported(s.user["id"], exam["code"])
     if s.get("report_msg"): st.success(s.pop("report_msg"))
-    redo = [d for d in det if d["Status"] != "Correct"]
+    if not show_ans: st.info("🔒 " + answers_note(exam["code"]))
+    redo = [d for d in det if d["Status"] != "Correct"] if show_ans else []        # retrying would reveal the answers
     if redo and st.button(f"🎯 Retry my {len(redo)} wrong / skipped questions", type="primary"):
         qs = [{k: d[k] for k in ("question", "options", "answer", "section", "topic", "difficulty", "explanation")} for d in redo]
         start(dict(code="PRACTICE", title="Retry: wrong & skipped questions", duration_minutes=max(5, math.ceil(len(qs) * 0.8)),
@@ -861,9 +921,11 @@ if s.submitted:
         with st.expander(f"{icon} Q{i+1} · {d['topic']} · {d['difficulty']} · {d['time']}s · {d['Category']}", expanded=s.get("report_open") == i):
             st.write(d["question"])
             st.write(f"**Your answer:** {d['options'][d['user']] if d['user'] is not None else 'Not attempted'}")
-            st.write(f"**Correct answer:** {d['options'][d['answer']]}")
-            st.info(d["explanation"])
-            if store.qhash(d["question"]) in reported: st.caption("✓ You reported this question. Thank you.")
+            if show_ans:
+                st.write(f"**Correct answer:** {d['options'][d['answer']]}")
+                st.info(d["explanation"])
+            if not show_ans: pass
+            elif store.qhash(d["question"]) in reported: st.caption("✓ You reported this question. Thank you.")
             elif s.get("report_open") == i:
                 reason = st.selectbox("What is wrong?", REPORT_REASONS, key=f"rr_{i}")
                 note = st.text_area("Anything else? (optional)", max_chars=300, key=f"rn_{i}")
