@@ -6,7 +6,8 @@ Shown only to a browser session that signed in with the ADMIN_PASSWORD secret (s
 import html
 import json
 import re
-from datetime import datetime, timedelta
+import sys
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
@@ -378,8 +379,33 @@ def _reports(db, ctx):
             db.report_delete_group(code, h); db.log("report deleted", f"{code}: {first.question[:60]}"); _flash("Reports deleted.")
 
 
+# ---------------------------------------------------------------- system check
+def _system(db, ctx):
+    """A health check of the real deployment: the things that most often go wrong."""
+    cat = ctx["exam_catalog"](); files = [e for e in cat if e["source"] == "file" and e["questions"]]
+    old_db = ctx["root"] / "history.db"; stu, att = db.students_summary(), db.all_attempts(1)
+    rows = [("✅" if db.persistent else "⚠️", "Database",
+             "PostgreSQL: accounts and scores are kept permanently." if db.persistent else
+             "A local file. Accounts and scores are ERASED when the app restarts. Add DATABASE_URL in Streamlit Secrets (see SETUP.md)."),
+            ("✅" if not files else "⚠️", "Exam answers in GitHub",
+             "No exam files in the repo." if not files else f"{len(files)} exam file(s) are in your repo and anyone can read the answers: {', '.join(e['code'] for e in files[:4])}"
+             f"{'...' if len(files) > 4 else ''}. Move them to the database (Exams tab), then delete the files from GitHub."),
+            ("✅" if ctx["admin_pw_len"] >= 12 else "⚠️", "Admin password",
+             f"{ctx['admin_pw_len']} characters." + ("" if ctx["admin_pw_len"] >= 12 else " That is short. Use 12 or more, for example four random words.")),
+            ("⚠️" if (db.persistent and old_db.exists()) else "✅", "Old history file",
+             "history.db is in your app folder. It may hold old names and scores. Delete it from GitHub." if (db.persistent and old_db.exists()) else "No leftover history.db."),
+            ("✅" if cat else "⚠️", "Exams", f"{len(cat)} exam(s) available." if cat else "There are no exams. Add one in the Exams tab.")]
+    with st.container(border=True, key="adm_system"):
+        st.markdown("#### 🩺 System check")
+        for icon, name, msg in rows: st.markdown(f"{icon} **{name}:** {msg}")
+        tzi = ctx["tz"](); now = datetime.now(timezone.utc)
+        st.caption(f"{len(stu)} student(s) · server time {now.strftime('%d %b %H:%M')} UTC = {now.astimezone(tzi).strftime('%d %b %H:%M')} in your time zone · "
+                   f"Python {sys.version.split()[0]} · Streamlit {st.__version__}")
+
+
 # ---------------------------------------------------------------- settings
 def _settings(db, ctx):
+    _system(db, ctx)
     cur = db.get_settings()
     with st.form("adm_settings"), st.container():
         st.markdown("#### 🛡 Proctoring")
