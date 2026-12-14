@@ -100,7 +100,10 @@ def get_store():
 try:
     STORE = get_store()
 except Exception as e:      # never show the connection string
-    st.error(f"Could not open the database ({type(e).__name__}). Check the DATABASE_URL secret."); st.stop()
+    st.error("The database is not answering right now.")
+    st.markdown("**If you run this app:** open your Supabase (or Neon) dashboard and check that the project is not paused. Free projects pause after about a week "
+                f"without use. Restore it, then press Try again. If it keeps failing, check the `DATABASE_URL` secret. (Technical detail: {type(e).__name__})")
+    st.button("🔄 Try again", key="db_retry"); st.stop()
 
 @st.cache_data(ttl=5, show_spinner=False)
 def _settings_cached():
@@ -760,7 +763,7 @@ def admin_login():
 
 if ADMIN_PW and STORE.is_admin_session(sid()):                      # admins see the dashboard instead of the student pages
     admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=settings_changed,
-                           exam_raw=exam_raw, file_raw=file_exam_raw, tz=tz))
+                           exam_raw=exam_raw, file_raw=file_exam_raw, tz=tz, root=ROOT, admin_pw_len=len(ADMIN_PW or "")))
     st.stop()
 
 if "user" not in s:                                  # a refresh keeps you signed in for 12 hours
