@@ -408,3 +408,33 @@ class Store:
             u, err = self.register(name, pin)
             out.append((name, pin if u else "", "created" if u else err))
         return out
+
+    # ---------- backup and restore ----------
+    def export_all(self):
+        """Everything worth keeping, as plain data: accounts (PINs stay scrambled), results, exams added in the dashboard, rules, settings, reports."""
+        out = {"format": 1, "created": time.time(), "tables": {}}
+        with self.engine.connect() as c:
+            for t in (users, attempts, exams, exam_rules, settings, reports):
+                rows = [dict(r) for r in c.execute(t.select()).mappings().all()]
+                if t.name == "settings": rows = [r for r in rows if not r["key"].startswith("_")]      # sign-in lock counters are not data
+                out["tables"][t.name] = rows
+        return out
+
+    def restore_all(self, data):
+        """Puts a backup into this database. Only allowed when it holds no students, attempts or reports yet, so nothing is overwritten.
+        Exams, rules and settings that already exist here are kept. Returns an error text, or None on success."""
+        if not isinstance(data, dict) or data.get("format") != 1 or not isinstance(data.get("tables"), dict):
+            return "This is not a backup file made by this app."
+        with self.engine.begin() as c:
+            if any(c.execute(text(f"SELECT COUNT(*) FROM {t}")).scalar() for t in ("users", "attempts", "reports")):
+                return "A restore only works into an empty database. This one already has students or results."
+            for t, key in ((users, None), (attempts, None), (reports, None), (exams, "code"), (exam_rules, "code"), (settings, "key")):
+                rows = [{k: v for k, v in r.items() if k in t.c} for r in data["tables"].get(t.name, [])]
+                if key:
+                    have = {r[0] for r in c.execute(text(f"SELECT {key} FROM {t.name}")).all()}
+                    rows = [r for r in rows if r.get(key) not in have]
+                if rows: c.execute(t.insert(), rows)
+            if self.kind == "postgres":       # the id counters must continue after the restored rows
+                for name in ("users", "attempts", "reports"):
+                    c.execute(text(f"SELECT setval(pg_get_serial_sequence('{name}', 'id'), COALESCE((SELECT MAX(id) FROM {name}), 0) + 1, false)"))
+        return None
