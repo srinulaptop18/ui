@@ -112,6 +112,18 @@ def _settings_cached():
 def cfg():
     return _settings_cached()
 
+def hosted():
+    """True when the app is open on a public web address and not on your own computer."""
+    try: host = (st.context.headers.get("host") or "").lower()
+    except Exception: host = ""
+    return bool(host) and not host.startswith(("localhost", "127.0.0.1", "[::1]", "0.0.0.0"))
+
+def ephemeral_warning():
+    """On a public address without a database, everything is erased when the app sleeps. Say so loudly."""
+    if hosted() and not STORE.persistent:
+        st.warning("⚠️ **Test mode:** accounts and scores on this app are NOT saved permanently. They are erased when the app goes to sleep or restarts. "
+                   "Please tell the teacher to finish the setup.")
+
 FLAG_AT = int(cfg()["flag_limit"])
 
 @st.cache_data(ttl=5, show_spinner=False)
@@ -721,6 +733,7 @@ def instructions():
 
 def login_screen():
     hero("🚆 RRB ALP CBT-1 – Daily Mock Test", "Sign in to take tests and keep your scores.")
+    ephemeral_warning()
     _, mid, _ = st.columns([1, 1.7, 1])
     with mid, st.container(border=True, key="authbox"):
         t_in, t_new = st.tabs(["🔑  Sign in", "✨  Create account"])
@@ -763,7 +776,7 @@ def admin_login():
 
 if ADMIN_PW and STORE.is_admin_session(sid()):                      # admins see the dashboard instead of the student pages
     admin.render(STORE, dict(hero=hero, sign_out=sign_out, exam_catalog=exam_catalog, normalize=normalize, settings_changed=settings_changed,
-                           exam_raw=exam_raw, file_raw=file_exam_raw, tz=tz, root=ROOT, admin_pw_len=len(ADMIN_PW or "")))
+                           exam_raw=exam_raw, file_raw=file_exam_raw, tz=tz, root=ROOT, admin_pw_len=len(ADMIN_PW or ""), hosted=hosted()))
     st.stop()
 
 if "user" not in s:                                  # a refresh keeps you signed in for 12 hours
@@ -782,6 +795,7 @@ if "exam" not in s:
     ub1.markdown(f"<div class='userbar'>👤 Signed in as <b>{html.escape(s.user['name'])}</b></div>", unsafe_allow_html=True)
     ub2.button("Sign out", key="logout", on_click=sign_out, width="stretch")
     if cfg()["announcement"]: st.markdown(f"<div class='announce'>📢 {html.escape(cfg()['announcement'])}</div>", unsafe_allow_html=True)
+    ephemeral_warning()
     d = inprog_load()
     if d:
         left = d["exam"]["duration_minutes"] * 60 - (time.time() - d["start"])
