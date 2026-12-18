@@ -68,6 +68,17 @@ session ends after 2 hours without activity. Press **Sign out** when you are don
 At the top of **Settings** is a **🩺 System check** for your live app. Open it after each deployment. It tells you plainly if results would be erased on a restart
 (no database connected), if exam files with answers are still in GitHub, if an old `history.db` is lying in the repo, or if your admin password is short.
 
+## Backups (do this even with the database)
+In **Settings > 💾 Backup and restore** press **Prepare a full backup** and download the file. It holds every account (PINs stay scrambled),
+result, exam you added in the dashboard, rule, report and setting. Keep it private. Download one after each test day.
+If an app ever loses its data (for example a new app without a database), sign in as admin and **restore** the file: students sign in with their
+old PINs and their results are back. A restore only works into an **empty** database, so it can never overwrite anything. It is also how you
+move from the local file to the hosted database: connect the database first, then restore.
+
+**Why did the accounts disappear when the app slept?** An app with no `DATABASE_URL` keeps everything in a file on Streamlit's free server,
+and Streamlit wipes that file when the app sleeps or restarts. The app now shows a warning to everyone, and a red banner to you, whenever it
+runs on a public address without a database. Data lost before the database was connected cannot be recovered.
+
 ## If students see "The database is not answering right now"
 Free Supabase projects **pause after about a week without use**. Open your Supabase dashboard, press **Restore project**, wait a minute, then press
 **Try again** on the app. Nothing is lost when a project pauses. If it keeps failing, check the `DATABASE_URL` secret (a wrong password or a copied
