@@ -384,9 +384,10 @@ def _system(db, ctx):
     """A health check of the real deployment: the things that most often go wrong."""
     cat = ctx["exam_catalog"](); files = [e for e in cat if e["source"] == "file" and e["questions"]]
     old_db = ctx["root"] / "history.db"; stu, att = db.students_summary(), db.all_attempts(1)
-    rows = [("✅" if db.persistent else "⚠️", "Database",
+    rows = [("✅" if db.persistent else "❌" if ctx["hosted"] else "⚠️", "Database",
              "PostgreSQL: accounts and scores are kept permanently." if db.persistent else
-             "A local file. Accounts and scores are ERASED when the app restarts. Add DATABASE_URL in Streamlit Secrets (see SETUP.md)."),
+             ("NOT CONNECTED. Accounts and scores are ERASED every time this app goes to sleep or restarts. Add DATABASE_URL in Streamlit Secrets (SETUP.md, steps 1 and 2)."
+              if ctx["hosted"] else "A local file on this computer. It is kept here, but a hosted copy of the app would lose it. Add DATABASE_URL in Streamlit Secrets before hosting.")),
             ("✅" if not files else "⚠️", "Exam answers in GitHub",
              "No exam files in the repo." if not files else f"{len(files)} exam file(s) are in your repo and anyone can read the answers: {', '.join(e['code'] for e in files[:4])}"
              f"{'...' if len(files) > 4 else ''}. Move them to the database (Exams tab), then delete the files from GitHub."),
@@ -432,6 +433,25 @@ def _settings(db, ctx):
     e1, e2 = st.columns(2)
     e1.download_button("⬇ All students (CSV)", _csv(stu), "students.csv", "text/csv", width="stretch")
     e2.download_button("⬇ All attempts (CSV)", _csv(att), "attempts.csv", "text/csv", width="stretch")
+    with st.container(border=True, key="adm_backup"):
+        st.markdown("#### 💾 Backup and restore")
+        st.caption("A backup holds every account (PINs stay scrambled), result, exam you added here, rule, report and setting. Keep the file private. "
+                   "It is also how you move to a new database: connect it, sign in here, then restore.")
+        if st.button("Prepare a full backup", key="adm_bk_prep"):
+            s.adm_backup = (datetime.now().strftime("%Y-%m-%d_%H%M"), json.dumps(db.export_all(), ensure_ascii=False).encode("utf-8"))
+        if s.get("adm_backup"):
+            st.download_button(f"⬇ Download backup_{s.adm_backup[0]}.json", s.adm_backup[1], f"backup_{s.adm_backup[0]}.json", "application/json", key="adm_bk_dl")
+        up = st.file_uploader("Restore from a backup file (only into an empty database)", type=["json"], key="adm_restore_up")
+        if up is not None:
+            try: data = json.loads(up.getvalue().decode("utf-8-sig"))
+            except ValueError: data = None; st.error("That file is not valid JSON.")
+            if data is not None:
+                t = data.get("tables", {}) if isinstance(data, dict) else {}
+                st.info(f"This backup has {len(t.get('users', []))} student(s), {len(t.get('attempts', []))} attempt(s) and {len(t.get('exams', []))} exam(s).")
+                if st.button("Restore it into this database", type="primary", key="adm_restore_go"):
+                    err = db.restore_all(data)
+                    if err: st.error(err)
+                    else: db.log("restore backup", f"{len(t.get('users', []))} students, {len(t.get('attempts', []))} attempts"); ctx["settings_changed"](); _flash("Backup restored. Students can sign in with their old PINs.")
     with st.container(border=True, key="adm_danger"):
         st.markdown("#### ⚠ Danger zone")
         ok = st.checkbox(f"I understand this deletes all {len(att)} attempts of every student and cannot be undone", key="adm_ok_purge")
@@ -447,6 +467,9 @@ def render(db, ctx):
     top[0].markdown("<div class='userbar'>Signed in as <b>Administrator</b> · the session ends after 2 hours without activity</div>", unsafe_allow_html=True)
     top[1].button("Sign out", key="adm_out", on_click=ctx["sign_out"], width="stretch")
     if s.get("adm_msg"): st.success(s.pop("adm_msg"))
+    if ctx["hosted"] and not db.persistent:
+        st.error("⚠️ **Accounts and scores are NOT being saved permanently.** This app has no database connected, so everything is erased whenever it goes to sleep or restarts. "
+                 "Connect a database now: SETUP.md, steps 1 and 2. Until then, download a backup (Settings) regularly.")
     t = st.tabs(["📊  Overview", "👥  Students", "🧾  Attempts", "📚  Exams", "🚩  Reports", "⚙️  Settings", "🕘  Activity log"])
     with t[0]: _overview(db)
     with t[1]: _students(db)
